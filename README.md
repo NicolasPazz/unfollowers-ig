@@ -36,10 +36,17 @@ Create a `.env` file in the project root:
 
 ```env
 IG_USERNAME=your_instagram_username    # required
-MAX_PER_DAY=50                          # optional: max unfollows per day
-MAX_PER_HOUR=10                         # optional: max unfollows per hour
-STOP_USERNAME=                          # optional: stop the bulk unfollow when this user is reached
+MAX_PER_HOUR=15                         # target pace: spacing = 3600/MAX_PER_HOUR s (±20% jitter)
+MAX_PER_DAY=200                         # hard cap of EFFECTIVE actions per rolling 24h
+STOP_USERNAME=                          # optional: stop the bulk run when this user is reached
 ```
+
+`MAX_PER_HOUR` / `MAX_PER_DAY` apply to both bulk unfollow (5) and bulk follow
+(7). Only actions that **actually took effect** count toward them (skips,
+already-done and failures don't). When the daily cap is hit the run **sleeps**
+until a slot frees (no busy loop); when Instagram shows "Action Blocked" it
+**backs off for a few hours and retries** the same account. `200/day` and
+`15/hour` are conservative, established-account defaults.
 
 Only `IG_USERNAME` is required; the app throws on startup if it is missing.
 
@@ -170,6 +177,10 @@ true;some_user;https://www.instagram.com/some_user/
   "keep" decisions (rows set to `false`) are preserved in `data/keep_following.txt`
   and re-applied on every regeneration. (The follow-back side works the same via
   `data/skip_follow.txt`.)
+- **Self-updating decisions.** On each regeneration, keep/skip entries that are
+  no longer candidates (they now follow you back, or you no longer follow them)
+  are **pruned** from the decision file, so the list stays current instead of
+  carrying stale decisions forever. Guarded against empty snapshots.
 
 ### Option 5 — bulk unfollow
 
@@ -182,12 +193,27 @@ the account if it ever came back as a candidate). This is skipped if
 
 Then it processes every row with `marcado=true`, in order. For each user it:
 
-1. Opens the profile and confirms you are actually following them.
-2. Clicks "Following" → "Unfollow" and waits for the request to confirm.
-3. Removes the row from the CSV and appends the username to
-   `data/unfollowed.txt`.
-4. Waits a randomized delay derived from `MAX_PER_DAY` / `MAX_PER_HOUR` before
-   the next one.
+1. Opens the profile and **pre-checks the real button state** — if you are not
+   actually following them (stale CSV), it skips without acting.
+2. Clicks "Following" → "Unfollow" and confirms by the button **flipping to
+   "Follow"** (Instagram shows no popup), polling the label rather than waiting
+   on a network request.
+3. On a confirmed unfollow: removes the row from the CSV, appends the username
+   to `data/unfollowed.txt`, and records a timestamp in
+   `data/unfollow_history.log` (used for the daily cap). A skip/unavailable is
+   also dropped from the CSV but **not** counted; a failure stays in the CSV to
+   retry later.
+4. Paces with a `~3600/MAX_PER_HOUR` s delay (±20% jitter) **after an effective
+   unfollow only**.
+
+**Rolling daily cap.** When `MAX_PER_DAY` effective unfollows have happened in
+the last 24h, the run does a single long **sleep** (dropping the page to
+`about:blank` to free memory) until the oldest one ages out, then continues —
+no polling, minimal CPU/RAM.
+
+**Action-block back-off.** If Instagram shows its "Action Blocked" / "Try again
+later" dialog, the run **sleeps a few hours and retries the same account**
+(up to ~48h of patient waiting) instead of burning through the list.
 
 If `STOP_USERNAME` is set, the loop stops after processing that user.
 
@@ -216,15 +242,25 @@ Each decision is written to the CSV immediately. Advancing is near-instant: the
 current profile and the next few are preloaded in background tabs, and the next
 one is brought to the front once it is already loaded.
 
+**Resume.** Progress is checkpointed per flow and per scope (e.g.
+`data/review_progress_unfollow_marked.txt`). If you close the browser
+mid-review, picking the same option again **resumes right after the last account
+you decided on** instead of re-showing everyone — resolved against the full CSV
+order, so it works even if your last action flipped that row out of the current
+scope. A completed pass clears its checkpoint; delete the file to start over.
+
 After reviewing, run **option 5** (unfollow) or **option 7** (follow) to apply
 the decisions to everyone still marked `true`.
 
 ### Option 7 — bulk follow
 
 Follows every row of `to_follow.csv` marked `true`, in order: it opens each
-profile, confirms you don't already follow them, clicks **Follow**, removes the
-row from the CSV and appends the username to `data/followed.txt`, then waits the
-`MAX_PER_DAY` / `MAX_PER_HOUR` delay. `STOP_USERNAME` stops the loop.
+profile, confirms you don't already follow them, clicks **Follow**, and confirms
+by the button flipping to "Following" (or "Requested"). On a confirmed follow it
+removes the row from the CSV, appends the username to `data/followed.txt`, and
+records a timestamp in `data/follow_history.log`. It honours the same pacing,
+rolling daily cap (sleep) and action-block back-off as option 5, counting only
+effective follows. `STOP_USERNAME` stops the loop.
 
 ## How it works
 
@@ -260,9 +296,12 @@ row from the CSV and appends the username to `data/followed.txt`, then waits the
 | `data/unfollowers.csv` | Unfollow candidates (`marcado;usuario;url`) |
 | `data/keep_following.txt` | Unfollowers you chose to keep (survive CSV rebuilds) |
 | `data/unfollowed.txt` | Users already unfollowed (append log) |
+| `data/unfollow_history.log` | Timestamps of effective unfollows (rolling daily cap) |
 | `data/to_follow.csv` | Follow-back candidates (`marcado;usuario;url`) |
 | `data/skip_follow.txt` | "To follow" accounts you chose to skip |
 | `data/followed.txt` | Users already followed (append log) |
+| `data/follow_history.log` | Timestamps of effective follows (rolling daily cap) |
+| `data/review_progress_*.txt` | Resume checkpoints per review flow/scope |
 | `app.log` | Runtime log |
 
 ## Notes and limitations
@@ -274,8 +313,12 @@ row from the CSV and appends the username to `data/followed.txt`, then waits the
   (obfuscated, frequently changing) CSS classes and DOM structure. If a run
   fails to find an element, the selectors in `src/pages/selectors.ts` likely
   need updating.
-- **Rate limits.** Unfollowing too fast can trigger action blocks. Set
-  `MAX_PER_DAY` / `MAX_PER_HOUR` conservatively.
+- **Rate limits.** Unfollowing/following too fast can trigger action blocks.
+  The app paces at `MAX_PER_HOUR`, enforces a rolling `MAX_PER_DAY` cap (only
+  effective actions count), sleeps when the cap is hit, and backs off for hours
+  when it detects an "Action Blocked" dialog. Instagram publishes no official
+  numbers; `15/hour` + `200/day` are conservative community estimates for an
+  established account (lower for new accounts).
 - **Multiple tabs.** Review mode opens a few background tabs at once to preload
   profiles.
 - Use at your own risk; automating Instagram may violate its Terms of Service.
