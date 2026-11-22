@@ -2,146 +2,569 @@ import { Page } from "playwright";
 import fs from "fs";
 import path from "path";
 import { logger } from "./logger.ts";
-import { InstagramPage } from "./pages/instagramPage.ts";
+import { InstagramPage, RateLimitError } from "./pages/instagramPage.ts";
 import { MAX_PER_DAY, MAX_PER_HOUR } from "./config.ts";
+
+// Decision files: usernames you chose to NOT act on. They outlive the
+// regenerated CSVs, so your choices survive even when the candidate lists are
+// rebuilt from scratch.
+//   keep_following.txt -> unfollowers you decided to KEEP following
+//   skip_follow.txt    -> "to follow" accounts you decided to SKIP
+const KEEP_FILE = "keep_following.txt";
+const SKIP_FILE = "skip_follow.txt";
+
+// Review progress files: remember the last username you decided on during a
+// "marked" review pass (option 8/9 -> 1). If you close the browser mid-review,
+// running the same option again resumes right AFTER that username instead of
+// re-showing everyone you already went through. Cleared automatically when a
+// pass reaches the end; delete the file by hand to start a pass over from the top.
+const PROGRESS_UNFOLLOW_FILE = "review_progress_unfollow.txt";
+const PROGRESS_FOLLOW_FILE = "review_progress_follow.txt";
 
 // ---------------------------------------------------------------------------
 //  Scraping: followers / following / unfollowers
 // ---------------------------------------------------------------------------
 
-function writeUsernames(fileName: string, usernames: string[]): void {
+// Reads a newline-delimited username file under data/ into a Set.
+function readUserSet(fileName: string): Set<string> {
+    const p = path.resolve("data", fileName);
+    if (!fs.existsSync(p)) return new Set();
+    return new Set(
+        fs
+            .readFileSync(p, "utf-8")
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean)
+    );
+}
+
+// Writes a username Set back to a data/ file.
+function writeUserSet(fileName: string, set: Set<string>): void {
+    const p = path.resolve("data", fileName);
+    fs.mkdirSync("data", { recursive: true });
+    fs.writeFileSync(p, set.size ? [...set].join("\n") + "\n" : "", "utf-8");
+}
+
+// Adds (present=true) or removes (present=false) a username from a decision file.
+function setUserInList(fileName: string, username: string, present: boolean) {
+    const set = readUserSet(fileName);
+    if (present) set.add(username);
+    else set.delete(username);
+    writeUserSet(fileName, set);
+}
+
+// --- Review progress (resume support) -------------------------------------
+// Last username decided in the current "marked" pass, or null if none saved.
+function readProgress(fileName: string): string | null {
+    const p = path.resolve("data", fileName);
+    if (!fs.existsSync(p)) return null;
+    const v = fs.readFileSync(p, "utf-8").trim();
+    return v || null;
+}
+
+// Remember the last username decided, so a mid-review close can resume later.
+function writeProgress(fileName: string, username: string): void {
+    fs.mkdirSync("data", { recursive: true });
+    fs.writeFileSync(path.resolve("data", fileName), username + "\n", "utf-8");
+}
+
+// Forget saved progress (called when a pass completes).
+function clearProgress(fileName: string): void {
+    const p = path.resolve("data", fileName);
+    if (fs.existsSync(p)) fs.rmSync(p);
+}
+
+// Progress is tracked per (flow, scope): each sub-menu choice (1/2/3) keeps its
+// own checkpoint, so resuming "set to unfollow" never interferes with "the ones
+// you chose to keep". e.g. review_progress_unfollow.txt -> *_unfollow_marked.txt
+function scopedProgressFile(base: string, scope: ReviewScope): string {
+    return base.replace(/\.txt$/, `_${scope}.txt`);
+}
+
+// Drops from the keep/whitelist file (keep_following.txt) any account you no
+// longer follow, judged by the current following.txt snapshot. Stale entries
+// are pointless (you can't keep following someone you don't follow) and would
+// wrongly re-whitelist the account if it ever reappeared as a candidate. Guarded
+// so an empty/missing following.txt never wipes the whole whitelist. Returns the
+// usernames removed.
+function pruneKeepFileAgainstFollowing(): string[] {
+    const following = readUserSet("following.txt");
+    if (following.size === 0) return []; // no reliable snapshot; don't touch it
+    const keep = readUserSet(KEEP_FILE);
+    const removed: string[] = [];
+    for (const user of keep) {
+        if (!following.has(user)) {
+            keep.delete(user);
+            removed.push(user);
+        }
+    }
+    if (removed.length) writeUserSet(KEEP_FILE, keep);
+    return removed;
+}
+
+// Usernames currently present in column 2 of a review CSV.
+function readCsvUsernames(csvPath: string): Set<string> {
+    if (!fs.existsSync(csvPath)) return new Set();
+    const set = new Set<string>();
+    for (const line of fs
+        .readFileSync(csvPath, "utf-8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .slice(1)) {
+        const cols = line.split(";");
+        if (cols[1]) set.add(cols[1]);
+    }
+    return set;
+}
+
+// Merges freshly scraped usernames into the file as a UNION (append-only), so
+// what a round misses (Instagram recycles rows in long lists) gets filled in by
+// later rounds. Returns how many usernames were NEW this call.
+function mergeUsernames(fileName: string, scraped: string[]): number {
     const outputPath = path.resolve("data", fileName);
     fs.mkdirSync("data", { recursive: true });
-    fs.writeFileSync(outputPath, usernames.join("\n"), "utf-8");
-    logger.info(`✅ Saved ${usernames.length} users to ${outputPath}`);
+
+    const existing = fs.existsSync(outputPath)
+        ? fs
+              .readFileSync(outputPath, "utf-8")
+              .split("\n")
+              .map((s) => s.trim())
+              .filter(Boolean)
+        : [];
+    const known = new Set(existing);
+
+    let added = 0;
+    for (const user of scraped) {
+        if (!known.has(user)) {
+            known.add(user);
+            existing.push(user);
+            added++;
+        }
+    }
+
+    fs.writeFileSync(
+        outputPath,
+        existing.length ? existing.join("\n") + "\n" : "",
+        "utf-8"
+    );
+    logger.info(
+        `✅ ${fileName}: +${added} new (total ${existing.length}; this round saw ${scraped.length}).`
+    );
+    return added;
 }
 
-export async function getFollowing(page: Page, username: string) {
+// Returns how many NEW accounts were added to following.txt this call.
+export async function getFollowing(
+    page: Page,
+    username: string
+): Promise<number> {
     const ig = new InstagramPage(page);
     await ig.openFollowingList(username);
-    writeUsernames("following.txt", await ig.extractListUsernames());
+    return mergeUsernames("following.txt", await ig.extractListUsernames());
 }
 
-export async function getFollowers(page: Page, username: string) {
+// Returns how many NEW accounts were added to followers.txt this call.
+export async function getFollowers(
+    page: Page,
+    username: string
+): Promise<number> {
     const ig = new InstagramPage(page);
     await ig.openFollowersList(username);
-    writeUsernames("followers.txt", await ig.extractListUsernames());
+    return mergeUsernames("followers.txt", await ig.extractListUsernames());
 }
 
-export async function getUnfollowers() {
+// Returns how many NEW unfollowers were appended to the CSV this call.
+// Regenerates a candidate CSV (unfollowers or to-follow) FRESH from the current
+// followers.txt / following.txt, so accounts whose relationship changed since
+// last run drop in/out automatically. Your "don't act on this one" decisions are
+// preserved via the decision file (false rows), which is also seeded from any
+// pre-existing false rows in the CSV so older decisions aren't lost. Returns how
+// many candidates are NEW vs the previous CSV.
+interface CandidateSpec {
+    csvFile: string;
+    decisionFile: string;
+    label: string; // what a "false" row means, e.g. "kept" / "skipped"
+    compute: (following: Set<string>, followers: Set<string>) => string[];
+}
+
+function regenerateCandidates(spec: CandidateSpec): number {
     const followingPath = path.resolve("data", "following.txt");
     const followersPath = path.resolve("data", "followers.txt");
     if (!fs.existsSync(followingPath) || !fs.existsSync(followersPath)) {
         logger.error(
             "❌ following.txt and followers.txt must exist. Run the corresponding options first."
         );
-        return;
+        return 0;
     }
 
-    const following = new Set(
-        fs
-            .readFileSync(followingPath, "utf-8")
-            .split("\n")
-            .filter(Boolean)
-    );
-    const followers = new Set(
-        fs
-            .readFileSync(followersPath, "utf-8")
-            .split("\n")
-            .filter(Boolean)
-    );
-    const unfollowers = [...following].filter((user) => !followers.has(user));
+    const following = readUserSet("following.txt");
+    const followers = readUserSet("followers.txt");
+    const candidates = spec.compute(following, followers);
+    const candidateSet = new Set(candidates);
 
-    const unfollowersCsvPath = path.resolve("data", "unfollowers.csv");
+    const csvPath = path.resolve("data", spec.csvFile);
     fs.mkdirSync("data", { recursive: true });
 
-    let existingUsernames = new Set<string>();
-    if (fs.existsSync(unfollowersCsvPath)) {
-        const lines = fs
-            .readFileSync(unfollowersCsvPath, "utf-8")
+    const prev = readCsvUsernames(csvPath);
+
+    // Seed/merge the decision file from any existing "false" rows so previous
+    // decisions (including ones made before this file existed) survive.
+    const decided = readUserSet(spec.decisionFile);
+    if (fs.existsSync(csvPath)) {
+        for (const line of fs
+            .readFileSync(csvPath, "utf-8")
             .split(/\r?\n/)
-            .filter(Boolean);
-        for (const line of lines.slice(1)) {
+            .filter(Boolean)
+            .slice(1)) {
             const cols = line.split(";");
-            if (cols[1]) existingUsernames.add(cols[1]);
+            const isFalse = (cols[0]?.trim().toLowerCase() ?? "") !== "true";
+            if (cols[1] && isFalse) decided.add(cols[1]);
         }
     }
 
-    const newRows = [];
-    for (const user of unfollowers) {
-        if (!existingUsernames.has(user)) {
-            const url = `https://www.instagram.com/${user}/`;
-            // New rows default to "true" (everyone is an unfollow candidate).
-            newRows.push(["true", user, url]);
+    // Keep the decision file fresh: drop any kept/skipped account that is no
+    // longer a candidate (they now follow you back, or you no longer follow
+    // them), so the list reflects the current relationship instead of carrying
+    // stale decisions forever. Guarded so an empty/partial snapshot (which would
+    // make candidateSet bogus) never wipes your decisions.
+    const prunedDecisions: string[] = [];
+    if (following.size > 0 && followers.size > 0 && candidateSet.size > 0) {
+        for (const u of [...decided]) {
+            if (!candidateSet.has(u)) {
+                decided.delete(u);
+                prunedDecisions.push(u);
+            }
         }
     }
+    writeUserSet(spec.decisionFile, decided);
 
-    let writeHeader = !fs.existsSync(unfollowersCsvPath);
-    const csvLines = newRows.map((row) => row.join(";"));
-    if (csvLines.length > 0) {
-        // CSV columns: marcado;usuario;url  (flag;username;url)
-        const toWrite =
-            (writeHeader ? "marcado;usuario;url\n" : "") +
-            csvLines.join("\n") +
-            "\n";
-        fs.appendFileSync(unfollowersCsvPath, toWrite, "utf-8");
+    // Rebuild the CSV fresh: false if the user is in the decision file, else true.
+    const rows = candidates.map(
+        (u) =>
+            `${decided.has(u) ? "false" : "true"};${u};https://www.instagram.com/${u}/`
+    );
+    fs.writeFileSync(
+        csvPath,
+        "marcado;usuario;url\n" + (rows.length ? rows.join("\n") + "\n" : ""),
+        "utf-8"
+    );
+
+    const added = candidates.filter((u) => !prev.has(u)).length;
+    const removed = [...prev].filter((u) => !candidateSet.has(u)).length;
+    const falseCount = candidates.filter((u) => decided.has(u)).length;
+    logger.info(
+        `✅ ${spec.csvFile}: ${candidates.length} total (+${added} new, -${removed} no longer apply); ` +
+            `${falseCount} marked false (${spec.label}).`
+    );
+    if (prunedDecisions.length) {
         logger.info(
-            `✅ Added ${newRows.length} new unfollowers to ${unfollowersCsvPath}`
+            `🧽 Removed ${prunedDecisions.length} stale decision(s) from ${spec.decisionFile} ` +
+                `(no longer candidates): ${prunedDecisions.join(", ")}.`
+        );
+    }
+    return added;
+}
+
+// Accounts you follow who don't follow you back (following − followers).
+// Returns how many NEW unfollowers appeared vs the previous CSV.
+export async function getUnfollowers(): Promise<number> {
+    return regenerateCandidates({
+        csvFile: "unfollowers.csv",
+        decisionFile: KEEP_FILE,
+        label: "kept / whitelisted",
+        compute: (following, followers) =>
+            [...following].filter((u) => !followers.has(u)),
+    });
+}
+
+// Knobs for the full-scan loop. All optional; sensible defaults below.
+export interface ScrapeLoopOptions {
+    // How many consecutive rounds where every not-yet-complete list adds nothing
+    // new before we give up on them. Default 2.
+    requiredStableRounds?: number;
+    // Hard cap on rounds so it can never loop forever. Default 10.
+    maxRounds?: number;
+    // Pause between rounds (ms) to space out requests so Instagram's 429
+    // rate-limit takes longer to trigger. Default 75000 (75 s). 0 disables it.
+    cooldownBetweenRoundsMs?: number;
+}
+
+// A list is "complete" ONLY once its collected count reaches the number shown on
+// the profile. It is NOT marked complete just because a round added nothing —
+// a round can legitimately add 0 while still below the real count (Instagram
+// loaded a partial/overlapping page), and stopping then would under-collect.
+// Stopping at the target is also what prevents over-collecting (re-opening the
+// followers modal many times makes Instagram inject "suggested" accounts).
+// If the profile count couldn't be read (target null), a list is never marked
+// complete here; the loop's "N empty rounds in a row" rule stops it instead.
+function categoryComplete(size: number, target: number | null): boolean {
+    return target != null && size >= target;
+}
+
+// Scrapes followers + following + unfollowers, repeating because Instagram loads
+// these long lists in chunks and recycles rows, so one pass misses some. Starts
+// FRESH (clears the files) for a current snapshot, reads the profile's declared
+// counts up front, and stops re-scraping each list once it reaches that count —
+// which also stops it from accumulating "suggested" junk. The loop ends when
+// both lists are complete, or after `requiredStableRounds` empty rounds, or at
+// the `maxRounds` safety cap. Verbose logging makes the repetition clearly
+// intentional, not a freeze.
+export async function scrapeUntilStable(
+    page: Page,
+    username: string,
+    options: ScrapeLoopOptions = {}
+) {
+    const requiredStableRounds = options.requiredStableRounds ?? 2;
+    const maxRounds = options.maxRounds ?? 10;
+    const cooldownMs = options.cooldownBetweenRoundsMs ?? 75000;
+
+    // Fresh snapshot.
+    for (const f of ["followers.txt", "following.txt"]) {
+        const p = path.resolve("data", f);
+        if (fs.existsSync(p)) fs.writeFileSync(p, "", "utf-8");
+    }
+    logger.info("🧹 Cleared followers.txt / following.txt for a fresh snapshot.");
+
+    // Ground truth: the counts on the profile header. Used as per-list targets.
+    const ig = new InstagramPage(page);
+    await ig.openProfile(username);
+    const target = await ig.declaredCounts();
+    logger.info(
+        `🎯 Profile shows ${target.followers ?? "?"} followers and ` +
+            `${target.following ?? "?"} following. Each list stops scraping once ` +
+            `it reaches its number (prevents collecting "suggested" junk).`
+    );
+
+    logger.info(
+        `🔁 Full scan started. The followers → following → unfollowers cycle ` +
+            `REPEATS on purpose until both lists reach the profile counts (or ` +
+            `${requiredStableRounds} empty rounds; safety cap ${maxRounds} rounds). ` +
+            `There is a ${Math.round(cooldownMs / 1000)}s pause between rounds to ` +
+            `avoid the 429 rate-limit. This is NOT a freeze — watch the totals below.`
+    );
+
+    let zeroRounds = 0;
+    let round = 0;
+    let doneFollowers = false;
+    let doneFollowing = false;
+    let rateLimited = false;
+
+    while (
+        !(doneFollowers && doneFollowing) &&
+        zeroRounds < requiredStableRounds &&
+        round < maxRounds
+    ) {
+        round++;
+        logger.info(`\n🔁 ===== Round ${round}/${maxRounds} =====`);
+
+        let fAdded = 0;
+        let gAdded = 0;
+        try {
+            if (doneFollowers) {
+                logger.info(
+                    `🔁 Round ${round}: followers already complete, skipping.`
+                );
+            } else {
+                logger.info(`🔁 Round ${round}: scraping followers...`);
+                fAdded = await getFollowers(page, username);
+                const size = readUserSet("followers.txt").size;
+                if (categoryComplete(size, target.followers)) {
+                    doneFollowers = true;
+                    logger.info(
+                        `✅ Followers complete (${size}${
+                            target.followers != null
+                                ? `/${target.followers}`
+                                : ""
+                        }); will not scrape them again.`
+                    );
+                }
+            }
+
+            if (doneFollowing) {
+                logger.info(
+                    `🔁 Round ${round}: following already complete, skipping.`
+                );
+            } else {
+                logger.info(`🔁 Round ${round}: scraping following...`);
+                gAdded = await getFollowing(page, username);
+                const size = readUserSet("following.txt").size;
+                if (categoryComplete(size, target.following)) {
+                    doneFollowing = true;
+                    logger.info(
+                        `✅ Following complete (${size}${
+                            target.following != null
+                                ? `/${target.following}`
+                                : ""
+                        }); will not scrape them again.`
+                    );
+                }
+            }
+        } catch (err) {
+            if (err instanceof RateLimitError) {
+                rateLimited = true;
+                logger.warn(
+                    `🛑 Round ${round}: ${err.message} Stopping the scan now so ` +
+                        `Instagram's "Suggestions" don't contaminate your lists. ` +
+                        `Wait a while (minutes to a few hours) and run option 4 again.`
+                );
+                break;
+            }
+            throw err;
+        }
+
+        logger.info(`🔁 Round ${round}: computing unfollowers...`);
+        const uAdded = await getUnfollowers();
+
+        // The stop counter looks ONLY at the lists that still haven't reached
+        // their target (the ones actually being scraped this round). Unfollowers
+        // are derived, so they don't count. A list that is already complete
+        // contributes 0 because it is skipped. If every still-incomplete list
+        // added nothing new this round, it's an "empty round".
+        const activeNew = fAdded + gAdded;
+        zeroRounds = activeNew === 0 ? zeroRounds + 1 : 0;
+
+        logger.info(
+            `🔁 Round ${round} result: +${fAdded} followers, +${gAdded} following, ` +
+                `+${uAdded} unfollowers. Consecutive empty rounds (incomplete lists): ` +
+                `${zeroRounds}/${requiredStableRounds}.`
+        );
+
+        const willRunAnother =
+            !(doneFollowers && doneFollowing) &&
+            zeroRounds < requiredStableRounds &&
+            round < maxRounds;
+
+        if (willRunAnother) {
+            if (cooldownMs > 0) {
+                logger.info(
+                    `🔁 Not done yet. Waiting ${Math.round(
+                        cooldownMs / 1000
+                    )}s before the next round to avoid Instagram's 429 rate-limit ` +
+                        `(spacing out requests). Not a freeze — the next round starts after this.`
+                );
+                await page.waitForTimeout(cooldownMs);
+            } else {
+                logger.info(
+                    `🔁 Not done yet, another round will run. Expected, not a loop bug.`
+                );
+            }
+        }
+    }
+
+    if (rateLimited) {
+        logger.warn(
+            `⚠️ Scan cancelled after ${round} rounds due to Instagram rate-limiting. ` +
+                `The data kept is whatever loaded cleanly before the 429.`
+        );
+    } else if (doneFollowers && doneFollowing) {
+        logger.info(
+            `✅ Full scan complete after ${round} rounds: both lists reached their targets.`
+        );
+    } else if (zeroRounds >= requiredStableRounds) {
+        logger.info(
+            `✅ Full scan stopped after ${round} rounds: the lists that hadn't ` +
+                `reached their target added nothing new for ${requiredStableRounds} ` +
+                `rounds in a row.`
         );
     } else {
-        logger.info("❌ No new unfollowers to add.");
+        logger.warn(
+            `⚠️ Stopped at the ${maxRounds}-round safety cap. Raise maxRounds and ` +
+                `run again if the counts below don't match.`
+        );
     }
+
+    // Cross-check collected totals against the profile counts read up front.
+    const savedFollowers = readUserSet("followers.txt").size;
+    const savedFollowing = readUserSet("following.txt").size;
+    const check = (label: string, saved: number, shown: number | null) => {
+        if (shown == null) {
+            logger.warn(`⚠️ Could not read the ${label} count to verify.`);
+        } else if (saved !== shown) {
+            logger.warn(
+                `⚠️ ${label} mismatch: collected ${saved} but the profile shows ${shown} ` +
+                    `(off by ${Math.abs(shown - saved)}). Run option 4 again to try to fill the gap.`
+            );
+        } else {
+            logger.info(`✅ ${label} match: ${saved} = profile's ${shown}.`);
+        }
+    };
+    check("Followers", savedFollowers, target.followers);
+    check("Following", savedFollowing, target.following);
+}
+
+// Opposite of getUnfollowers: accounts that follow you that you do NOT follow
+// back (followers − following). Regenerated fresh each run from the current
+// followers/following; your "skip" decisions survive via the skip file.
+export async function getToFollow(): Promise<number> {
+    return regenerateCandidates({
+        csvFile: "to_follow.csv",
+        decisionFile: SKIP_FILE,
+        label: "skipped",
+        compute: (following, followers) =>
+            [...followers].filter((u) => !following.has(u)),
+    });
 }
 
 // ---------------------------------------------------------------------------
 //  Bulk unfollow
 // ---------------------------------------------------------------------------
 
+// Outcome of trying to unfollow one account:
+//   unfollowed            -> we followed them and the button flipped to "Follow"
+//   already-not-following -> we didn't actually follow them (stale CSV)
+//   unavailable           -> the profile page isn't available
+//   failed                -> clicked unfollow but could not confirm it
+type UnfollowResult =
+    | "unfollowed"
+    | "already-not-following"
+    | "unavailable"
+    | "failed";
+
 async function unfollowUser(
     userName: string,
     ig: InstagramPage,
     retries = 1
-): Promise<boolean> {
-    logger.info(`Starting unfollow for: ${userName}`);
+): Promise<UnfollowResult> {
+    logger.info(`🚫 Unfollowing ${userName}...`);
 
     await ig.openProfile(userName);
-
-    logger.info(`Waiting for the left button...`);
 
     try {
         await ig.waitForFollowButton();
     } catch (err) {
         if (await ig.isProfileUnavailable()) {
-            logger.warn(`❌ The page for ${userName} is not available.`);
-            return false;
+            logger.warn(`⚠️  ${userName}: profile not available — skipping.`);
+            return "unavailable";
         }
         throw err;
     }
 
+    // Pre-check the REAL button state before acting. The CSV can be out of date
+    // (you may have already unfollowed them, or never followed them), so never
+    // trust the file alone.
     if (!(await ig.isFollowing())) {
-        logger.warn(`❌ You don't follow ${userName}`);
-        return false;
+        logger.warn(
+            `⏭️  ${userName}: you are not following them (already unfollowed / list stale) — skipping.`
+        );
+        return "already-not-following";
     }
 
-    logger.info(`Waiting for the unfollow button...`);
     await ig.clickUnfollow();
 
-    logger.info(`Waiting for unfollow confirmation...`);
-    await ig.waitUnfollowRequest();
-
-    await ig.page.waitForTimeout(10000);
-    const unfollowed = await ig.wasUnfollowed();
-
-    if (!unfollowed && retries > 0) {
-        logger.warn(`❌ Could not unfollow ${userName}, retrying...`);
-        return unfollowUser(userName, ig, retries - 1);
-    } else if (unfollowed) {
+    // No popup appears; the only reliable signal is the button flipping to
+    // "Follow"/"Seguir". Poll for it instead of waiting on a network request.
+    if (await ig.waitUntilNotFollowing(20000)) {
         logger.info(`✅ Unfollowed ${userName}`);
-        return true;
+        return "unfollowed";
     }
 
-    logger.error(`❌ Could not unfollow ${userName} after one retry`);
-    return false;
+    if (retries > 0) {
+        logger.warn(`❌ ${userName}: still shows as following — retrying once...`);
+        return unfollowUser(userName, ig, retries - 1);
+    }
+
+    logger.error(`❌ Could not confirm the unfollow of ${userName}.`);
+    return "failed";
 }
 
 function getRandomSleepMs() {
@@ -157,6 +580,16 @@ function getRandomSleepMs() {
 export async function unfollow(page: Page) {
     const stopUserName = process.env.STOP_USERNAME;
     const ig = new InstagramPage(page);
+
+    // Clean the whitelist first: anyone you kept (marcado=false) but no longer
+    // follow is removed from keep_following.txt.
+    const prunedKeep = pruneKeepFileAgainstFollowing();
+    if (prunedKeep.length) {
+        logger.info(
+            `🧽 Removed ${prunedKeep.length} account(s) from the keep-list ` +
+                `(${KEEP_FILE}) that you no longer follow: ${prunedKeep.join(", ")}.`
+        );
+    }
 
     const csvPath = path.resolve("data", "unfollowers.csv");
     if (!fs.existsSync(csvPath)) {
@@ -194,14 +627,155 @@ export async function unfollow(page: Page) {
         )
         .filter(([marked, user]) => marked === "true" && user)
         .map(([, user]) => user);
-    logger.info(`🔎 Marked for unfollow: ${usersToUnfollow.join(", ")}`);
+    logger.info(`🔎 ${usersToUnfollow.length} account(s) marked for unfollow.`);
 
     const unfollowedPath = path.resolve("data", "unfollowed.txt");
     if (!fs.existsSync(unfollowedPath))
         fs.writeFileSync(unfollowedPath, "", "utf-8");
 
     for (const user of usersToUnfollow) {
-        const unfollowed = await unfollowUser(user, ig);
+        const result = await unfollowUser(user, ig);
+
+        // "failed" stays in the CSV so it can be retried on a later run. Every
+        // other outcome means the account is resolved (no longer a valid
+        // target), so drop it from the CSV.
+        const resolved = result !== "failed";
+        if (resolved) {
+            const cur = fs
+                .readFileSync(csvPath, "utf-8")
+                .split(/\r?\n/)
+                .filter(Boolean);
+            const [curHeader, ...curData] = cur;
+            const updatedLines = curData.filter(
+                (row) => row.split(";")[1] !== user
+            );
+            fs.writeFileSync(
+                csvPath,
+                [curHeader, ...updatedLines].join("\n") + "\n",
+                "utf-8"
+            );
+        }
+
+        // Only a real unfollow performed THIS run is recorded in unfollowed.txt.
+        if (result === "unfollowed") {
+            fs.appendFileSync(unfollowedPath, user + "\n", "utf-8");
+        }
+
+        logger.info(`Done with ${user} (${result}).`);
+
+        if (user === stopUserName) {
+            logger.info(`🛑 Stopping unfollow at ${stopUserName}`);
+            break;
+        }
+
+        // Pace only after a real unfollow; skips/unavailables cost nothing.
+        if (result === "unfollowed") {
+            const sleepMs = getRandomSleepMs();
+            if (sleepMs > 0) {
+                logger.info(
+                    `⏳ Waiting ${(sleepMs / 60000).toFixed(2)} minutes...`
+                );
+                await page.waitForTimeout(sleepMs);
+            }
+        }
+    }
+
+    logger.info("✅ Unfollow process finished for all users.");
+}
+
+// ---------------------------------------------------------------------------
+//  Bulk follow (opposite of bulk unfollow)
+// ---------------------------------------------------------------------------
+
+async function followUser(
+    userName: string,
+    ig: InstagramPage,
+    retries = 1
+): Promise<boolean> {
+    logger.info(`➕ Following ${userName}...`);
+
+    await ig.openProfile(userName);
+
+    try {
+        await ig.waitForFollowButton();
+    } catch (err) {
+        if (await ig.isProfileUnavailable()) {
+            logger.warn(`⚠️  ${userName}: profile not available — skipping.`);
+            return false;
+        }
+        throw err;
+    }
+
+    if (await ig.isFollowing()) {
+        logger.warn(`⏭️  ${userName}: you already follow them — skipping.`);
+        return false;
+    }
+
+    await ig.clickFollow();
+
+    // Like unfollow, there's no popup: confirm by the button flipping to
+    // "Following"/"Siguiendo" (or "Requested" for private accounts).
+    if (await ig.waitUntilFollowing(20000)) {
+        logger.info(`✅ Followed ${userName}`);
+        return true;
+    }
+
+    if (retries > 0) {
+        logger.warn(`❌ ${userName}: follow not confirmed — retrying once...`);
+        return followUser(userName, ig, retries - 1);
+    }
+
+    logger.error(`❌ Could not confirm the follow of ${userName}.`);
+    return false;
+}
+
+export async function followBack(page: Page) {
+    const stopUserName = process.env.STOP_USERNAME;
+    const ig = new InstagramPage(page);
+
+    const csvPath = path.resolve("data", "to_follow.csv");
+    if (!fs.existsSync(csvPath)) {
+        logger.error(
+            "❌ data/to_follow.csv does not exist. Generate it with getToFollow()."
+        );
+        return;
+    }
+
+    const lines = fs
+        .readFileSync(csvPath, "utf-8")
+        .split(/\r?\n/)
+        .filter(Boolean);
+    if (lines.length <= 1) {
+        logger.error("❌ The CSV has no data rows (header only or empty).");
+        return;
+    }
+
+    const usersToFollow = lines
+        .slice(1)
+        .map((line) => line.split(";"))
+        .filter(
+            (cols) =>
+                cols.length >= 2 &&
+                cols[0] !== undefined &&
+                cols[1] !== undefined
+        )
+        .map(
+            (cols) =>
+                [
+                    cols[0]?.trim().toLowerCase() ?? "false",
+                    cols[1] ?? "error",
+                ] as const
+        )
+        .filter(([marked, user]) => marked === "true" && user)
+        .map(([, user]) => user);
+    logger.info(`🔎 Marked to follow: ${usersToFollow.join(", ")}`);
+
+    const followedPath = path.resolve("data", "followed.txt");
+    if (!fs.existsSync(followedPath))
+        fs.writeFileSync(followedPath, "", "utf-8");
+
+    for (const user of usersToFollow) {
+        const followed = await followUser(user, ig);
 
         const cur = fs
             .readFileSync(csvPath, "utf-8")
@@ -220,16 +794,16 @@ export async function unfollow(page: Page) {
             "utf-8"
         );
 
-        fs.appendFileSync(unfollowedPath, user + "\n", "utf-8");
+        fs.appendFileSync(followedPath, user + "\n", "utf-8");
 
-        logger.info(`Unfollow process finished for: ${user}`);
+        logger.info(`Follow process finished for: ${user}`);
 
         if (user === stopUserName) {
-            logger.info(`🛑 Stopping unfollow at ${stopUserName}`);
+            logger.info(`🛑 Stopping follow at ${stopUserName}`);
             break;
         }
 
-        if (unfollowed) {
+        if (followed) {
             const sleepMs = getRandomSleepMs();
             if (sleepMs > 0) {
                 logger.info(
@@ -240,15 +814,21 @@ export async function unfollow(page: Page) {
         }
     }
 
-    logger.info("✅ Unfollow process finished for all users.");
+    logger.info("✅ Follow process finished for all users.");
 }
 
 // ===========================================================================
-//  REVIEW MODE (Tinder-style): Unfollow / Keep (whitelist)
+//  REVIEW MODE (Tinder-style)
 // ===========================================================================
 
-// Users marked "true" in the CSV (the unfollow candidates).
-function getMarkedUsers(csvPath: string): string[] {
+// Which rows of a review CSV to go through.
+//   "marked"   -> only rows with marcado = true
+//   "unmarked" -> only rows with marcado = false
+//   "all"      -> every row
+export type ReviewScope = "marked" | "unmarked" | "all";
+
+// Usernames from the CSV matching the requested scope.
+function getUsersByScope(csvPath: string, scope: ReviewScope): string[] {
     const lines = fs
         .readFileSync(csvPath, "utf-8")
         .split(/\r?\n/)
@@ -256,43 +836,123 @@ function getMarkedUsers(csvPath: string): string[] {
     return lines
         .slice(1)
         .map((l) => l.split(";"))
-        .filter((c) => (c[0]?.trim().toLowerCase() ?? "") === "true" && c[1])
+        .filter((c) => {
+            if (!c[1]) return false;
+            const flag = (c[0]?.trim().toLowerCase() ?? "") === "true";
+            if (scope === "marked") return flag;
+            if (scope === "unmarked") return !flag;
+            return true; // "all"
+        })
         .map((c) => c[1] as string);
 }
 
-// Changes a user's "marcado" flag in the CSV.
-function updateMarcado(csvPath: string, username: string, unfollow: boolean) {
+// Changes a user's "marcado" flag in the CSV (true = will be acted on).
+// Updates the in-place CSV flag AND the decision file, so the choice survives a
+// fresh regeneration of the CSV. mark=false (keep/skip) => in the decision file;
+// mark=true (act on it) => removed from the decision file.
+function updateMarcado(
+    csvPath: string,
+    username: string,
+    mark: boolean,
+    decisionFile: string
+) {
     const lines = fs
         .readFileSync(csvPath, "utf-8")
         .split(/\r?\n/)
         .filter(Boolean);
-    if (lines.length === 0) return;
-    const header = lines[0];
-    const data = lines.slice(1).map((line) => {
-        const cols = line.split(";");
-        if (cols[1] === username) cols[0] = unfollow ? "true" : "false";
-        return cols.join(";");
-    });
-    fs.writeFileSync(csvPath, [header, ...data].join("\n") + "\n", "utf-8");
+    if (lines.length !== 0) {
+        const header = lines[0];
+        const data = lines.slice(1).map((line) => {
+            const cols = line.split(";");
+            if (cols[1] === username) cols[0] = mark ? "true" : "false";
+            return cols.join(";");
+        });
+        fs.writeFileSync(csvPath, [header, ...data].join("\n") + "\n", "utf-8");
+    }
+    setUserInList(decisionFile, username, !mark);
 }
 
-export async function reviewUnfollowers(page: Page) {
-    const csvPath = path.resolve("data", "unfollowers.csv");
+// UI/behaviour differences between the two review flows.
+interface ReviewUI {
+    csvFile: string; // CSV under data/
+    decisionFile: string; // file of "false" decisions (keep/skip)
+    progressFile: string; // file remembering the last-decided username (resume)
+    missingMsg: string; // shown when the CSV doesn't exist
+    emptyMsg: string; // shown when nothing is marked
+    heading: string; // log line + modal label
+    primaryLabel: string; // "yes" button text (marks true)
+    secondaryLabel: string; // "no" button text (marks false)
+    primaryColor: string; // "yes" button color
+    secondaryColor: string; // "no" button color
+    logYes: string; // log when marking true
+    logNo: string; // log when marking false
+}
+
+// Tinder-style review shared by the unfollow and follow flows. "yes" marks the
+// user true (will be acted on later), "no" marks them false. `scope` selects
+// which rows to go through (marked / unmarked / all).
+async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
+    const csvPath = path.resolve("data", ui.csvFile);
     if (!fs.existsSync(csvPath)) {
-        logger.error(
-            "❌ data/unfollowers.csv does not exist. Generate it with option 3 first."
-        );
+        logger.error(ui.missingMsg);
         return;
     }
 
-    const users = getMarkedUsers(csvPath);
+    const users = getUsersByScope(csvPath, scope);
     if (users.length === 0) {
-        logger.info("✅ No unfollowers marked for review.");
+        logger.info(ui.emptyMsg);
         return;
     }
+
+    // Resume: if a previous pass over this same scope was interrupted, pick up
+    // right after the last account you decided on, so you never re-review what
+    // you already went through. The checkpoint is resolved against the FULL CSV
+    // order (not the filtered list), so it still works even when your last
+    // action before closing flipped that account out of the current filter.
+    const progressFile = scopedProgressFile(ui.progressFile, scope);
+    let startIndex = 0;
+    const last = readProgress(progressFile);
+    if (last) {
+        const allUsers = fs
+            .readFileSync(csvPath, "utf-8")
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .slice(1)
+            .map((l) => l.split(";")[1] ?? "");
+        const cpPos = allUsers.indexOf(last);
+        if (cpPos >= 0) {
+            const posOf = new Map(allUsers.map((u, i) => [u, i] as const));
+            const firstPending = users.findIndex(
+                (u) => (posOf.get(u) ?? -1) > cpPos
+            );
+            if (firstPending < 0) {
+                logger.info(
+                    `✅ Nothing pending: you already went through this whole list (last: ${last}).`
+                );
+                clearProgress(progressFile);
+                return;
+            }
+            startIndex = firstPending;
+            if (startIndex > 0) {
+                logger.info(
+                    `⏩ Resuming after "${last}": ${
+                        users.length - startIndex
+                    } pending of ${users.length}.`
+                );
+            }
+        }
+    }
+
     logger.info(
-        `🧭 Reviewing ${users.length} real profiles (Unfollow / Keep).`
+        `🧭 ${ui.heading}: reviewing ${users.length - startIndex} real profiles.`
     );
+
+    const barArgBase = {
+        primaryLabel: ui.primaryLabel,
+        secondaryLabel: ui.secondaryLabel,
+        primaryColor: ui.primaryColor,
+        secondaryColor: ui.secondaryColor,
+    };
 
     await new InstagramPage(page).ensureSession();
 
@@ -300,7 +960,7 @@ export async function reviewUnfollowers(page: Page) {
     const AHEAD = 3; // profiles preloaded ahead (in background tabs)
 
     const pagesByIndex = new Map<number, Page>();
-    let cursor = 0;
+    let cursor = startIndex;
     let busy = false;
     let finished = false;
 
@@ -315,6 +975,7 @@ export async function reviewUnfollowers(page: Page) {
         await new InstagramPage(p).gotoProfile(user);
         await p
             .evaluate(injectBar, {
+                ...barArgBase,
                 username: user,
                 index: i,
                 total: users.length,
@@ -344,12 +1005,14 @@ export async function reviewUnfollowers(page: Page) {
                     await finishReview();
                     return;
                 }
-                const unfollow = action === "unfollow";
-                updateMarcado(csvPath, username, unfollow);
+                const mark = action === "yes";
+                updateMarcado(csvPath, username, mark, ui.decisionFile);
+                // Remember how far we got so a mid-review close can resume here.
+                writeProgress(progressFile, username);
                 logger.info(
-                    `${
-                        unfollow ? "🚫 Unfollow" : "✅ Keep (whitelist)"
-                    }: ${username} (${cursor + 1}/${users.length})`
+                    `${mark ? ui.logYes : ui.logNo}: ${username} (${
+                        cursor + 1
+                    }/${users.length})`
                 );
 
                 const prev = pagesByIndex.get(cursor);
@@ -358,6 +1021,8 @@ export async function reviewUnfollowers(page: Page) {
 
                 cursor++;
                 if (cursor >= users.length) {
+                    // Whole pass done: forget progress so next run starts fresh.
+                    clearProgress(progressFile);
                     await finishReview();
                     return;
                 }
@@ -370,13 +1035,15 @@ export async function reviewUnfollowers(page: Page) {
         }
     );
 
-    // The first profile uses the main tab; the next ones are preloaded.
-    pagesByIndex.set(0, page);
-    await new InstagramPage(page).gotoProfile(users[0] as string);
+    // The first profile uses the main tab; the next ones are preloaded. When
+    // resuming, "first" is the first pending profile (startIndex), not users[0].
+    pagesByIndex.set(startIndex, page);
+    await new InstagramPage(page).gotoProfile(users[startIndex] as string);
     await page
         .evaluate(injectBar, {
-            username: users[0] as string,
-            index: 0,
+            ...barArgBase,
+            username: users[startIndex] as string,
+            index: startIndex,
             total: users.length,
         })
         .catch(() => {});
@@ -391,11 +1058,74 @@ export async function reviewUnfollowers(page: Page) {
     }
 }
 
-// Code that runs INSIDE each tab: adds a floating bar with the
-// Unfollow / Keep / Quit buttons on top of the real profile.
-// It does not cover the content: you can scroll the grid and open photos,
-// reels and stories normally. Only the bar captures clicks (pointer-events).
-function injectBar(arg: { username: string; index: number; total: number }) {
+// Review the unfollowers (people you follow who don't follow you back): decide
+// who to actually unfollow (true) vs keep/whitelist (false).
+export async function reviewUnfollowers(
+    page: Page,
+    scope: ReviewScope = "marked"
+) {
+    await reviewList(
+        page,
+        {
+            csvFile: "unfollowers.csv",
+            decisionFile: KEEP_FILE,
+            progressFile: PROGRESS_UNFOLLOW_FILE,
+            missingMsg:
+                "❌ data/unfollowers.csv does not exist. Generate it with the 'Get unfollowers' option first.",
+            emptyMsg: "✅ No accounts to review for this choice.",
+            heading: "Unfollow / Keep",
+            primaryLabel: "✖ Unfollow",
+            secondaryLabel: "✓ Keep",
+            primaryColor: "#e0245e",
+            secondaryColor: "#17bf63",
+            logYes: "🚫 Unfollow",
+            logNo: "✅ Keep (whitelist)",
+        },
+        scope
+    );
+}
+
+// Review the "to follow" list (people who follow you that you don't follow
+// back): decide who to actually follow (true) vs skip (false).
+export async function reviewToFollow(
+    page: Page,
+    scope: ReviewScope = "marked"
+) {
+    await reviewList(
+        page,
+        {
+            csvFile: "to_follow.csv",
+            decisionFile: SKIP_FILE,
+            progressFile: PROGRESS_FOLLOW_FILE,
+            missingMsg:
+                "❌ data/to_follow.csv does not exist. Generate it with the 'Get to follow' option first.",
+            emptyMsg: "✅ No accounts to review for this choice.",
+            heading: "Follow / Skip",
+            primaryLabel: "✓ Follow",
+            secondaryLabel: "✖ Skip",
+            primaryColor: "#17bf63",
+            secondaryColor: "#8899a6",
+            logYes: "➕ Follow",
+            logNo: "⏭️ Skip",
+        },
+        scope
+    );
+}
+
+// Code that runs INSIDE each tab: adds a floating bar with the primary /
+// secondary / Quit buttons on top of the real profile. It does not cover the
+// content: you can scroll the grid and open photos, reels and stories normally.
+// Only the bar captures clicks (pointer-events). "yes" = primary (mark true),
+// "no" = secondary (mark false).
+function injectBar(arg: {
+    username: string;
+    index: number;
+    total: number;
+    primaryLabel: string;
+    secondaryLabel: string;
+    primaryColor: string;
+    secondaryColor: string;
+}) {
     const w = window as any;
     const username = arg.username;
     if (document.getElementById("__ig_review_bar")) return;
@@ -427,8 +1157,16 @@ function injectBar(arg: { username: string; index: number; total: number }) {
         '<span style="color:#fff;font-size:13px;font-weight:700;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">@' +
         username +
         "</span>" +
-        '<button id="__ig_unfollow" style="border:none;border-radius:12px;background:#e0245e;color:#fff;font-size:14px;font-weight:700;padding:10px 14px;cursor:pointer">✖ Unfollow</button>' +
-        '<button id="__ig_keep" style="border:none;border-radius:12px;background:#17bf63;color:#fff;font-size:14px;font-weight:700;padding:10px 14px;cursor:pointer">✓ Keep</button>' +
+        '<button id="__ig_yes" style="border:none;border-radius:12px;background:' +
+        arg.primaryColor +
+        ';color:#fff;font-size:14px;font-weight:700;padding:10px 14px;cursor:pointer">' +
+        arg.primaryLabel +
+        "</button>" +
+        '<button id="__ig_no" style="border:none;border-radius:12px;background:' +
+        arg.secondaryColor +
+        ';color:#fff;font-size:14px;font-weight:700;padding:10px 14px;cursor:pointer">' +
+        arg.secondaryLabel +
+        "</button>" +
         '<button id="__ig_quit" style="border:1px solid #333;border-radius:12px;background:#1b1b22;color:#aaa;font-size:13px;padding:10px 12px;cursor:pointer">Quit</button>' +
         "</div>";
     document.body.appendChild(bar);
@@ -438,13 +1176,13 @@ function injectBar(arg: { username: string; index: number; total: number }) {
             w.__igReview(action, username);
         } catch (e) {}
     };
-    (bar.querySelector("#__ig_unfollow") as HTMLElement).addEventListener(
+    (bar.querySelector("#__ig_yes") as HTMLElement).addEventListener(
         "click",
-        () => call("unfollow")
+        () => call("yes")
     );
-    (bar.querySelector("#__ig_keep") as HTMLElement).addEventListener(
+    (bar.querySelector("#__ig_no") as HTMLElement).addEventListener(
         "click",
-        () => call("keep")
+        () => call("no")
     );
     (bar.querySelector("#__ig_quit") as HTMLElement).addEventListener(
         "click",
@@ -457,16 +1195,13 @@ function injectBar(arg: { username: string; index: number; total: number }) {
             "keydown",
             (e: any) => {
                 if (!document.getElementById("__ig_review_bar")) return;
-                if (e.key === "ArrowLeft" || e.key === "u" || e.key === "U") {
+                // ArrowLeft = primary (yes), ArrowRight = secondary (no).
+                if (e.key === "ArrowLeft") {
                     e.preventDefault();
-                    call("unfollow");
-                } else if (
-                    e.key === "ArrowRight" ||
-                    e.key === "k" ||
-                    e.key === "K"
-                ) {
+                    call("yes");
+                } else if (e.key === "ArrowRight") {
                     e.preventDefault();
-                    call("keep");
+                    call("no");
                 } else if (e.key === "Escape") {
                     e.preventDefault();
                     call("quit");
