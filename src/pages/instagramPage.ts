@@ -386,6 +386,16 @@ export class InstagramPage {
         return TEXT.unavailable.test(text);
     }
 
+    // True when Instagram is showing its "Action Blocked" / "Try again later"
+    // dialog. The caller must stop acting and back off when this is true.
+    async isActionBlocked(): Promise<boolean> {
+        const texts = await this.page
+            .locator('div[role="dialog"]')
+            .allInnerTexts()
+            .catch(() => [] as string[]);
+        return texts.some((t) => TEXT.actionBlocked.test(t));
+    }
+
     // Current label of the main follow button ("Following"/"Siguiendo" when you
     // follow them, "Follow"/"Seguir" when you don't). Resilient: returns "" if
     // the button isn't there yet or the node detaches mid re-render, so callers

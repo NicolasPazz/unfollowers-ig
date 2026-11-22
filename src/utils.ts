@@ -506,6 +506,79 @@ export async function getToFollow(): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
+//  Rate limiting: pacing, rolling daily cap and action-block back-off
+// ---------------------------------------------------------------------------
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Timestamp logs of EFFECTIVE actions only (a real unfollow/follow that took
+// effect). Used to enforce the rolling daily cap across restarts. *.log files
+// are git-ignored.
+const UNFOLLOW_HISTORY_FILE = "unfollow_history.log";
+const FOLLOW_HISTORY_FILE = "follow_history.log";
+
+// When Instagram action-blocks us, wait this long (± jitter) before retrying
+// the same account, up to this many times (~ covers a multi-hour/day block).
+const BLOCK_BACKOFF_MS = 3 * 60 * 60 * 1000; // 3 h
+const MAX_BLOCK_SLEEPS = 16; // ~48 h of patient waiting
+
+// Spacing between consecutive effective actions, derived from MAX_PER_HOUR with
+// ±20% jitter so it never looks robotic. MAX_PER_DAY is NOT used here — it is a
+// hard cap enforced separately (see msUntilUnderDailyCap).
+function getRandomSleepMs(): number {
+    if (!(MAX_PER_HOUR > 0)) return 0;
+    const base = (60 * 60 * 1000) / MAX_PER_HOUR; // e.g. 15/h -> 240 s
+    return Math.floor(base * (0.8 + Math.random() * 0.4));
+}
+
+function withJitter(ms: number): number {
+    return Math.floor(ms * (0.8 + Math.random() * 0.4));
+}
+
+// Appends "now" to an action-history log (only ever called for a real action).
+function recordAction(fileName: string): void {
+    fs.mkdirSync("data", { recursive: true });
+    fs.appendFileSync(
+        path.resolve("data", fileName),
+        new Date().toISOString() + "\n",
+        "utf-8"
+    );
+}
+
+// Rolling cap: how long to wait before another action is allowed, based on how
+// many EFFECTIVE actions happened in the last 24 h. 0 means "go now". When the
+// cap is hit, this returns the time until the oldest in-window action ages out,
+// so the caller can sleep exactly that long (no polling).
+function msUntilUnderDailyCap(fileName: string, cap: number): number {
+    if (!(cap > 0)) return 0;
+    const p = path.resolve("data", fileName);
+    if (!fs.existsSync(p)) return 0;
+    const now = Date.now();
+    const times = fs
+        .readFileSync(p, "utf-8")
+        .split(/\r?\n/)
+        .map((s) => Date.parse(s.trim()))
+        .filter((t) => !Number.isNaN(t) && t >= now - DAY_MS)
+        .sort((a, b) => a - b);
+    if (times.length < cap) return 0;
+    // Need the (count - cap + 1)-th oldest to leave the window to free a slot.
+    const freeingAction = times[times.length - cap] as number;
+    return Math.max(0, freeingAction + DAY_MS - now);
+}
+
+// One genuine long sleep (never a busy loop): drop the heavy Instagram page to
+// free memory, wait, and let the caller re-check afterwards.
+async function longSleep(
+    page: Page,
+    ms: number,
+    reason: string
+): Promise<void> {
+    logger.info(`😴 ${reason} Sleeping ${(ms / DAY_MS * 24).toFixed(2)} h...`);
+    await page.goto("about:blank").catch(() => {});
+    await page.waitForTimeout(ms);
+}
+
+// ---------------------------------------------------------------------------
 //  Bulk unfollow
 // ---------------------------------------------------------------------------
 
@@ -513,11 +586,13 @@ export async function getToFollow(): Promise<number> {
 //   unfollowed            -> we followed them and the button flipped to "Follow"
 //   already-not-following -> we didn't actually follow them (stale CSV)
 //   unavailable           -> the profile page isn't available
+//   action-blocked        -> Instagram blocked the action (must back off)
 //   failed                -> clicked unfollow but could not confirm it
 type UnfollowResult =
     | "unfollowed"
     | "already-not-following"
     | "unavailable"
+    | "action-blocked"
     | "failed";
 
 async function unfollowUser(
@@ -529,6 +604,8 @@ async function unfollowUser(
 
     await ig.openProfile(userName);
 
+    if (await ig.isActionBlocked()) return "action-blocked";
+
     try {
         await ig.waitForFollowButton();
     } catch (err) {
@@ -536,6 +613,7 @@ async function unfollowUser(
             logger.warn(`⚠️  ${userName}: profile not available — skipping.`);
             return "unavailable";
         }
+        if (await ig.isActionBlocked()) return "action-blocked";
         throw err;
     }
 
@@ -549,7 +627,12 @@ async function unfollowUser(
         return "already-not-following";
     }
 
-    await ig.clickUnfollow();
+    try {
+        await ig.clickUnfollow();
+    } catch (err) {
+        if (await ig.isActionBlocked()) return "action-blocked";
+        throw err;
+    }
 
     // No popup appears; the only reliable signal is the button flipping to
     // "Follow"/"Seguir". Poll for it instead of waiting on a network request.
@@ -558,6 +641,9 @@ async function unfollowUser(
         return "unfollowed";
     }
 
+    // Didn't flip: an action block is the most likely reason — check for it.
+    if (await ig.isActionBlocked()) return "action-blocked";
+
     if (retries > 0) {
         logger.warn(`❌ ${userName}: still shows as following — retrying once...`);
         return unfollowUser(userName, ig, retries - 1);
@@ -565,16 +651,6 @@ async function unfollowUser(
 
     logger.error(`❌ Could not confirm the unfollow of ${userName}.`);
     return "failed";
-}
-
-function getRandomSleepMs() {
-    let sleepDay = MAX_PER_DAY > 0 ? (24 * 60 * 60 * 1000) / MAX_PER_DAY : 0;
-    let sleepHour = MAX_PER_HOUR > 0 ? (60 * 60 * 1000) / MAX_PER_HOUR : 0;
-
-    const min = Math.min(sleepHour, sleepDay);
-    const max = Math.max(sleepHour, sleepDay);
-
-    return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
 export async function unfollow(page: Page) {
@@ -628,40 +704,79 @@ export async function unfollow(page: Page) {
         .filter(([marked, user]) => marked === "true" && user)
         .map(([, user]) => user);
     logger.info(`🔎 ${usersToUnfollow.length} account(s) marked for unfollow.`);
+    logger.info(
+        `⚙️  Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/24h (effective unfollows only).`
+    );
 
     const unfollowedPath = path.resolve("data", "unfollowed.txt");
     if (!fs.existsSync(unfollowedPath))
         fs.writeFileSync(unfollowedPath, "", "utf-8");
 
-    for (const user of usersToUnfollow) {
-        const result = await unfollowUser(user, ig);
+    const removeFromCsv = (user: string) => {
+        const cur = fs
+            .readFileSync(csvPath, "utf-8")
+            .split(/\r?\n/)
+            .filter(Boolean);
+        const [curHeader, ...curData] = cur;
+        const updatedLines = curData.filter((row) => row.split(";")[1] !== user);
+        fs.writeFileSync(
+            csvPath,
+            [curHeader, ...updatedLines].join("\n") + "\n",
+            "utf-8"
+        );
+    };
 
-        // "failed" stays in the CSV so it can be retried on a later run. Every
-        // other outcome means the account is resolved (no longer a valid
-        // target), so drop it from the CSV.
-        const resolved = result !== "failed";
-        if (resolved) {
-            const cur = fs
-                .readFileSync(csvPath, "utf-8")
-                .split(/\r?\n/)
-                .filter(Boolean);
-            const [curHeader, ...curData] = cur;
-            const updatedLines = curData.filter(
-                (row) => row.split(";")[1] !== user
-            );
-            fs.writeFileSync(
-                csvPath,
-                [curHeader, ...updatedLines].join("\n") + "\n",
-                "utf-8"
+    let blockSleeps = 0;
+    let i = 0;
+    while (i < usersToUnfollow.length) {
+        // Rolling daily cap: wait (one long sleep, not a poll) until a slot
+        // frees. Only EFFECTIVE unfollows count toward it.
+        let waitMs: number;
+        while (
+            (waitMs = msUntilUnderDailyCap(UNFOLLOW_HISTORY_FILE, MAX_PER_DAY)) >
+            0
+        ) {
+            await longSleep(
+                page,
+                waitMs,
+                `🛑 Daily cap of ${MAX_PER_DAY} effective unfollows reached (last 24h).`
             );
         }
 
-        // Only a real unfollow performed THIS run is recorded in unfollowed.txt.
+        const user = usersToUnfollow[i] as string;
+        const result = await unfollowUser(user, ig);
+
+        // Action-blocked: do NOT advance and do NOT count it — back off for a
+        // few hours and retry the same account.
+        if (result === "action-blocked") {
+            blockSleeps++;
+            if (blockSleeps > MAX_BLOCK_SLEEPS) {
+                logger.error(
+                    `🛑 Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits — stopping. Check the account manually before retrying.`
+                );
+                break;
+            }
+            await longSleep(
+                page,
+                withJitter(BLOCK_BACKOFF_MS),
+                `⛔ Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
+            );
+            continue;
+        }
+        blockSleeps = 0; // any non-block outcome clears the streak
+
+        // "failed" stays in the CSV so it can be retried later. Every other
+        // outcome means the account is resolved, so drop it from the CSV.
+        if (result !== "failed") removeFromCsv(user);
+
+        // Only a real unfollow performed THIS run counts for limits + logs.
         if (result === "unfollowed") {
+            recordAction(UNFOLLOW_HISTORY_FILE);
             fs.appendFileSync(unfollowedPath, user + "\n", "utf-8");
         }
 
         logger.info(`Done with ${user} (${result}).`);
+        i++;
 
         if (user === stopUserName) {
             logger.info(`🛑 Stopping unfollow at ${stopUserName}`);
@@ -687,28 +802,39 @@ export async function unfollow(page: Page) {
 //  Bulk follow (opposite of bulk unfollow)
 // ---------------------------------------------------------------------------
 
+// Mirrors UnfollowResult for the follow flow.
+type FollowResult =
+    | "followed"
+    | "already-following"
+    | "unavailable"
+    | "action-blocked"
+    | "failed";
+
 async function followUser(
     userName: string,
     ig: InstagramPage,
     retries = 1
-): Promise<boolean> {
+): Promise<FollowResult> {
     logger.info(`➕ Following ${userName}...`);
 
     await ig.openProfile(userName);
+
+    if (await ig.isActionBlocked()) return "action-blocked";
 
     try {
         await ig.waitForFollowButton();
     } catch (err) {
         if (await ig.isProfileUnavailable()) {
             logger.warn(`⚠️  ${userName}: profile not available — skipping.`);
-            return false;
+            return "unavailable";
         }
+        if (await ig.isActionBlocked()) return "action-blocked";
         throw err;
     }
 
     if (await ig.isFollowing()) {
         logger.warn(`⏭️  ${userName}: you already follow them — skipping.`);
-        return false;
+        return "already-following";
     }
 
     await ig.clickFollow();
@@ -717,8 +843,10 @@ async function followUser(
     // "Following"/"Siguiendo" (or "Requested" for private accounts).
     if (await ig.waitUntilFollowing(20000)) {
         logger.info(`✅ Followed ${userName}`);
-        return true;
+        return "followed";
     }
+
+    if (await ig.isActionBlocked()) return "action-blocked";
 
     if (retries > 0) {
         logger.warn(`❌ ${userName}: follow not confirmed — retrying once...`);
@@ -726,7 +854,7 @@ async function followUser(
     }
 
     logger.error(`❌ Could not confirm the follow of ${userName}.`);
-    return false;
+    return "failed";
 }
 
 export async function followBack(page: Page) {
@@ -768,42 +896,79 @@ export async function followBack(page: Page) {
         )
         .filter(([marked, user]) => marked === "true" && user)
         .map(([, user]) => user);
-    logger.info(`🔎 Marked to follow: ${usersToFollow.join(", ")}`);
+    logger.info(`🔎 ${usersToFollow.length} account(s) marked to follow.`);
+    logger.info(
+        `⚙️  Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/24h (effective follows only).`
+    );
 
     const followedPath = path.resolve("data", "followed.txt");
     if (!fs.existsSync(followedPath))
         fs.writeFileSync(followedPath, "", "utf-8");
 
-    for (const user of usersToFollow) {
-        const followed = await followUser(user, ig);
-
+    const removeFromCsv = (user: string) => {
         const cur = fs
             .readFileSync(csvPath, "utf-8")
             .split(/\r?\n/)
             .filter(Boolean);
         const [curHeader, ...curData] = cur;
-
-        const updatedLines = curData.filter((row) => {
-            const cols = row.split(";");
-            return cols[1] !== user;
-        });
-
+        const updatedLines = curData.filter((row) => row.split(";")[1] !== user);
         fs.writeFileSync(
             csvPath,
             [curHeader, ...updatedLines].join("\n") + "\n",
             "utf-8"
         );
+    };
 
-        fs.appendFileSync(followedPath, user + "\n", "utf-8");
+    let blockSleeps = 0;
+    let i = 0;
+    while (i < usersToFollow.length) {
+        let waitMs: number;
+        while (
+            (waitMs = msUntilUnderDailyCap(FOLLOW_HISTORY_FILE, MAX_PER_DAY)) > 0
+        ) {
+            await longSleep(
+                page,
+                waitMs,
+                `🛑 Daily cap of ${MAX_PER_DAY} effective follows reached (last 24h).`
+            );
+        }
 
-        logger.info(`Follow process finished for: ${user}`);
+        const user = usersToFollow[i] as string;
+        const result = await followUser(user, ig);
+
+        if (result === "action-blocked") {
+            blockSleeps++;
+            if (blockSleeps > MAX_BLOCK_SLEEPS) {
+                logger.error(
+                    `🛑 Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits — stopping. Check the account manually before retrying.`
+                );
+                break;
+            }
+            await longSleep(
+                page,
+                withJitter(BLOCK_BACKOFF_MS),
+                `⛔ Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
+            );
+            continue;
+        }
+        blockSleeps = 0;
+
+        if (result !== "failed") removeFromCsv(user);
+
+        if (result === "followed") {
+            recordAction(FOLLOW_HISTORY_FILE);
+            fs.appendFileSync(followedPath, user + "\n", "utf-8");
+        }
+
+        logger.info(`Done with ${user} (${result}).`);
+        i++;
 
         if (user === stopUserName) {
             logger.info(`🛑 Stopping follow at ${stopUserName}`);
             break;
         }
 
-        if (followed) {
+        if (result === "followed") {
             const sleepMs = getRandomSleepMs();
             if (sleepMs > 0) {
                 logger.info(

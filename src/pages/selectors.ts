@@ -59,6 +59,13 @@ export const TEXT = {
     notFollowing: /^(seguir|follow)/i,
     unavailable: /no está disponible|isn't available|not available/i,
 
+    // Instagram's "Action Blocked" / "Try again later" dialog — the signal that
+    // we must stop acting right now. Matches the distinctive phrases in both
+    // Spanish and English (avoids generic words like "límite" to prevent false
+    // positives from unrelated UI text).
+    actionBlocked:
+        /acci[oó]n bloqueada|action blocked|try again later|vuelve a intentarlo m[aá]s tarde|int[eé]nta(?:lo)? de nuevo m[aá]s tarde|we restrict certain activity|restringimos cierta actividad/i,
+
     // Empty-state shown when the real followers/following list failed to load
     // (e.g. a 429 on friendships): Instagram shows this + "Suggestions for you"
     // instead of the real data. Reliable "this load failed" marker.
