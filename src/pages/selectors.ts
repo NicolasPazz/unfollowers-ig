@@ -12,18 +12,30 @@ export const SELECTORS = {
     loggedOut:
         'form#login_form, form#loginForm, input[name="pass"], input[name="password"], input[name="email"][autocomplete~="username"], input[name="username"]',
 
-    // Profile list links (URL-based, independent of the UI language).
-    followersLink: (username: string) => `a[href="/${username}/followers/"]`,
-    followingLink: (username: string) => `a[href="/${username}/following/"]`,
+    // Profile list links. Instagram no longer uses /username/followers/ hrefs;
+    // the links are now <a href="#" role="link"> distinguished only by their
+    // text ("seguidores"/"followers", "seguidos"/"following"). Matched by text,
+    // tolerant to Spanish/English. ("seguidos" is not a substring of
+    // "seguidores", and "following" is not a substring of "followers", so the
+    // two never collide.)
+    followersLink:
+        'a[role="link"]:has-text("seguidores"), a[role="link"]:has-text("followers")',
+    followingLink:
+        'a[role="link"]:has-text("seguidos"), a[role="link"]:has-text("following")',
 
-    // Scroll container of the followers/following modal. Very brittle: this is
-    // the first thing to re-check if the list stops scrolling to the end.
-    listScrollContainer:
-        "body > div.x1n2onr6.xzkaem6 > div:nth-child(2) > div > div > div.x9f619.x1n2onr6.x1ja2u2z > div > div.x1uvtmcs.x4k7w5x.x1h91t0o.x1beo9mf.xaigb6o.x12ejxvf.x3igimt.xarpa2k.xedcshv.x1lytzrv.x1t2pt76.x7ja8zs.x1n2onr6.x1qrby5j.x1jfb8zj > div > div > div > div > div.x7r02ix.x15fl9t6.x1yw9sn2.x1evh3fb.x4giqqa.xb88tzc.xw2csxc.x1odjw0f.x5fp0pe > div > div > div.x6nl9eh.x1a5l9x9.x7vuprf.x1mg3h75.x1lliihq.x1iyjqo2.xs83m0k.xz65tgg.x1rife3k.x1n2onr6",
+    // The followers/following modal root.
+    listDialog: 'div[role="dialog"]',
 
-    // Username text nodes inside the list modal.
-    listUsernameSpans:
-        'div div div div div div div div div span div a div div span[dir="auto"]',
+    // Profile links inside the modal (each row has two with the same href: the
+    // avatar and the username). We read the username from the href, which is a
+    // real /username/ URL — far more stable than Instagram's obfuscated classes.
+    // Deduping and filtering happen in extractListUsernames().
+    listUsernameLinks: 'div[role="dialog"] a[role="link"][href^="/"]',
+
+    // Per-row wrapper inside the modal (same class in the real list and in the
+    // rate-limited "Suggestions" fallback). Used to read one row at a time so we
+    // can skip suggestion rows by their subtitle text.
+    listRow: 'div[role="dialog"] div.x1qnrgzn',
 
     // Loading spinner shown while the list is still fetching more rows.
     // aria-label is localized, so match both Spanish and English UIs.
@@ -46,7 +58,22 @@ export const TEXT = {
     following: /^(siguiendo|following|solicitado|requested)/i,
     notFollowing: /^(seguir|follow)/i,
     unavailable: /no está disponible|isn't available|not available/i,
+
+    // Empty-state shown when the real followers/following list failed to load
+    // (e.g. a 429 on friendships): Instagram shows this + "Suggestions for you"
+    // instead of the real data. Reliable "this load failed" marker.
+    listEmptyState:
+        /ver[áa]s a todas las personas|you['’]?ll see all the (people|accounts)|aquí\s*verás/i,
+
+    // Subtitle that marks a SUGGESTION row (never present on a real follower /
+    // following row), so such rows can be filtered out of the extraction.
+    suggestionRow:
+        /sugerencias?\s+para\s+ti|siguen esta cuenta|sigue esta cuenta|suggested for you|follows? you|followed by/i,
 } as const;
+
+// Instagram API paths whose 429 means we are being rate-limited (and the modal
+// will fall back to "Suggestions for you").
+export const RATE_LIMIT_URL = /\/api\/v1\/friendships\//i;
 
 // Instagram endpoints the automation relies on.
 export const IG = {
