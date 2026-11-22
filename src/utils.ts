@@ -506,28 +506,27 @@ export async function getToFollow(): Promise<number> {
 }
 
 // ---------------------------------------------------------------------------
-//  Rate limiting: pacing, rolling daily cap and action-block back-off
+//  Rate limiting: pacing, calendar-day cap and action-block back-off
 // ---------------------------------------------------------------------------
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
 
 // Timestamp logs of EFFECTIVE actions only (a real unfollow/follow that took
-// effect). Used to enforce the rolling daily cap across restarts. *.log files
-// are git-ignored.
+// effect). Used to enforce the daily cap across restarts. *.log git-ignored.
 const UNFOLLOW_HISTORY_FILE = "unfollow_history.log";
 const FOLLOW_HISTORY_FILE = "follow_history.log";
 
 // When Instagram action-blocks us, wait this long (± jitter) before retrying
 // the same account, up to this many times (~ covers a multi-hour/day block).
-const BLOCK_BACKOFF_MS = 3 * 60 * 60 * 1000; // 3 h
+const BLOCK_BACKOFF_MS = 3 * HOUR_MS; // 3 h
 const MAX_BLOCK_SLEEPS = 16; // ~48 h of patient waiting
 
 // Spacing between consecutive effective actions, derived from MAX_PER_HOUR with
 // ±20% jitter so it never looks robotic. MAX_PER_DAY is NOT used here — it is a
-// hard cap enforced separately (see msUntilUnderDailyCap).
+// hard cap enforced separately (see msUntilDailyCapResets).
 function getRandomSleepMs(): number {
     if (!(MAX_PER_HOUR > 0)) return 0;
-    const base = (60 * 60 * 1000) / MAX_PER_HOUR; // e.g. 15/h -> 240 s
+    const base = HOUR_MS / MAX_PER_HOUR; // e.g. 20/h -> 180 s
     return Math.floor(base * (0.8 + Math.random() * 0.4));
 }
 
@@ -545,25 +544,40 @@ function recordAction(fileName: string): void {
     );
 }
 
-// Rolling cap: how long to wait before another action is allowed, based on how
-// many EFFECTIVE actions happened in the last 24 h. 0 means "go now". When the
-// cap is hit, this returns the time until the oldest in-window action ages out,
-// so the caller can sleep exactly that long (no polling).
-function msUntilUnderDailyCap(fileName: string, cap: number): number {
-    if (!(cap > 0)) return 0;
+// Count of EFFECTIVE actions logged since local midnight today.
+function actionsToday(fileName: string): number {
     const p = path.resolve("data", fileName);
     if (!fs.existsSync(p)) return 0;
-    const now = Date.now();
-    const times = fs
+    const n = new Date();
+    const midnight = new Date(
+        n.getFullYear(),
+        n.getMonth(),
+        n.getDate()
+    ).getTime();
+    return fs
         .readFileSync(p, "utf-8")
         .split(/\r?\n/)
         .map((s) => Date.parse(s.trim()))
-        .filter((t) => !Number.isNaN(t) && t >= now - DAY_MS)
-        .sort((a, b) => a - b);
-    if (times.length < cap) return 0;
-    // Need the (count - cap + 1)-th oldest to leave the window to free a slot.
-    const freeingAction = times[times.length - cap] as number;
-    return Math.max(0, freeingAction + DAY_MS - now);
+        .filter((t) => !Number.isNaN(t) && t >= midnight).length;
+}
+
+// Calendar-day cap: the limit resets at local 00:00, NOT 24h after each action.
+// Returns 0 if another action is allowed today, else the time until the next
+// local midnight (plus a 1-min buffer) so the caller sleeps exactly until reset.
+function msUntilDailyCapResets(fileName: string, cap: number): number {
+    if (!(cap > 0)) return 0;
+    if (actionsToday(fileName) < cap) return 0;
+    const n = new Date();
+    const nextMidnight = new Date(
+        n.getFullYear(),
+        n.getMonth(),
+        n.getDate() + 1,
+        0,
+        0,
+        0,
+        0
+    ).getTime();
+    return nextMidnight - n.getTime() + 60 * 1000;
 }
 
 // One genuine long sleep (never a busy loop): drop the heavy Instagram page to
@@ -573,7 +587,7 @@ async function longSleep(
     ms: number,
     reason: string
 ): Promise<void> {
-    logger.info(`😴 ${reason} Sleeping ${(ms / DAY_MS * 24).toFixed(2)} h...`);
+    logger.info(`😴 ${reason} Sleeping ${(ms / HOUR_MS).toFixed(2)} h...`);
     await page.goto("about:blank").catch(() => {});
     await page.waitForTimeout(ms);
 }
@@ -733,13 +747,15 @@ export async function unfollow(page: Page) {
         // frees. Only EFFECTIVE unfollows count toward it.
         let waitMs: number;
         while (
-            (waitMs = msUntilUnderDailyCap(UNFOLLOW_HISTORY_FILE, MAX_PER_DAY)) >
-            0
+            (waitMs = msUntilDailyCapResets(
+                UNFOLLOW_HISTORY_FILE,
+                MAX_PER_DAY
+            )) > 0
         ) {
             await longSleep(
                 page,
                 waitMs,
-                `🛑 Daily cap of ${MAX_PER_DAY} effective unfollows reached (last 24h).`
+                `🛑 Daily cap of ${MAX_PER_DAY} effective unfollows reached today; resuming at 00:00.`
             );
         }
 
@@ -924,12 +940,13 @@ export async function followBack(page: Page) {
     while (i < usersToFollow.length) {
         let waitMs: number;
         while (
-            (waitMs = msUntilUnderDailyCap(FOLLOW_HISTORY_FILE, MAX_PER_DAY)) > 0
+            (waitMs = msUntilDailyCapResets(FOLLOW_HISTORY_FILE, MAX_PER_DAY)) >
+            0
         ) {
             await longSleep(
                 page,
                 waitMs,
-                `🛑 Daily cap of ${MAX_PER_DAY} effective follows reached (last 24h).`
+                `🛑 Daily cap of ${MAX_PER_DAY} effective follows reached today; resuming at 00:00.`
             );
         }
 

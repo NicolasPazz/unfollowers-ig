@@ -36,17 +36,18 @@ Create a `.env` file in the project root:
 
 ```env
 IG_USERNAME=your_instagram_username    # required
-MAX_PER_HOUR=15                         # target pace: spacing = 3600/MAX_PER_HOUR s (±20% jitter)
-MAX_PER_DAY=200                         # hard cap of EFFECTIVE actions per rolling 24h
+MAX_PER_HOUR=20                         # target pace: spacing = 3600/MAX_PER_HOUR s (±20% jitter)
+MAX_PER_DAY=200                         # hard cap of EFFECTIVE actions per calendar day (resets at local 00:00)
 STOP_USERNAME=                          # optional: stop the bulk run when this user is reached
 ```
 
 `MAX_PER_HOUR` / `MAX_PER_DAY` apply to both bulk unfollow (5) and bulk follow
 (7). Only actions that **actually took effect** count toward them (skips,
-already-done and failures don't). When the daily cap is hit the run **sleeps**
-until a slot frees (no busy loop); when Instagram shows "Action Blocked" it
-**backs off for a few hours and retries** the same account. `200/day` and
-`15/hour` are conservative, established-account defaults.
+already-done and failures don't). The daily cap **resets at local 00:00** (not
+24h after each action); when it's hit the run **sleeps until the next midnight**
+(no busy loop); when Instagram shows "Action Blocked" it **backs off for a few
+hours and retries** the same account. `200/day` and `20/hour` are conservative,
+established-account defaults.
 
 Only `IG_USERNAME` is required; the app throws on startup if it is missing.
 
@@ -206,10 +207,10 @@ Then it processes every row with `marcado=true`, in order. For each user it:
 4. Paces with a `~3600/MAX_PER_HOUR` s delay (±20% jitter) **after an effective
    unfollow only**.
 
-**Rolling daily cap.** When `MAX_PER_DAY` effective unfollows have happened in
-the last 24h, the run does a single long **sleep** (dropping the page to
-`about:blank` to free memory) until the oldest one ages out, then continues —
-no polling, minimal CPU/RAM.
+**Daily cap (calendar day).** When `MAX_PER_DAY` effective unfollows have
+happened **today**, the run does a single long **sleep** (dropping the page to
+`about:blank` to free memory) until the next local **00:00**, then continues —
+no polling, minimal CPU/RAM. The cap counts per calendar day, not a rolling 24h.
 
 **Action-block back-off.** If Instagram shows its "Action Blocked" / "Try again
 later" dialog, the run **sleeps a few hours and retries the same account**
@@ -259,8 +260,8 @@ profile, confirms you don't already follow them, clicks **Follow**, and confirms
 by the button flipping to "Following" (or "Requested"). On a confirmed follow it
 removes the row from the CSV, appends the username to `data/followed.txt`, and
 records a timestamp in `data/follow_history.log`. It honours the same pacing,
-rolling daily cap (sleep) and action-block back-off as option 5, counting only
-effective follows. `STOP_USERNAME` stops the loop.
+daily cap (sleep until 00:00) and action-block back-off as option 5, counting
+only effective follows. `STOP_USERNAME` stops the loop.
 
 ## How it works
 
@@ -296,11 +297,11 @@ effective follows. `STOP_USERNAME` stops the loop.
 | `data/unfollowers.csv` | Unfollow candidates (`marcado;usuario;url`) |
 | `data/keep_following.txt` | Unfollowers you chose to keep (survive CSV rebuilds) |
 | `data/unfollowed.txt` | Users already unfollowed (append log) |
-| `data/unfollow_history.log` | Timestamps of effective unfollows (rolling daily cap) |
+| `data/unfollow_history.log` | Timestamps of effective unfollows (daily cap) |
 | `data/to_follow.csv` | Follow-back candidates (`marcado;usuario;url`) |
 | `data/skip_follow.txt` | "To follow" accounts you chose to skip |
 | `data/followed.txt` | Users already followed (append log) |
-| `data/follow_history.log` | Timestamps of effective follows (rolling daily cap) |
+| `data/follow_history.log` | Timestamps of effective follows (daily cap) |
 | `data/review_progress_*.txt` | Resume checkpoints per review flow/scope |
 | `app.log` | Runtime log |
 
@@ -314,11 +315,12 @@ effective follows. `STOP_USERNAME` stops the loop.
   fails to find an element, the selectors in `src/pages/selectors.ts` likely
   need updating.
 - **Rate limits.** Unfollowing/following too fast can trigger action blocks.
-  The app paces at `MAX_PER_HOUR`, enforces a rolling `MAX_PER_DAY` cap (only
-  effective actions count), sleeps when the cap is hit, and backs off for hours
-  when it detects an "Action Blocked" dialog. Instagram publishes no official
-  numbers; `15/hour` + `200/day` are conservative community estimates for an
-  established account (lower for new accounts).
+  The app paces at `MAX_PER_HOUR`, enforces a per-calendar-day `MAX_PER_DAY` cap
+  (resets at local 00:00; only effective actions count), sleeps until midnight
+  when the cap is hit, and backs off for hours when it detects an "Action
+  Blocked" dialog. Instagram publishes no official numbers; `20/hour` +
+  `200/day` are conservative community estimates for an established account
+  (lower for new accounts).
 - **Multiple tabs.** Review mode opens a few background tabs at once to preload
   profiles.
 - Use at your own risk; automating Instagram may violate its Terms of Service.
