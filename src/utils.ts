@@ -633,12 +633,24 @@ async function unfollowUser(
 
     // Pre-check the REAL button state before acting. The CSV can be out of date
     // (you may have already unfollowed them, or never followed them), so never
-    // trust the file alone.
-    if (!(await ig.isFollowing())) {
+    // trust the file alone — but WAIT for the button to settle into a definitive
+    // label first. Reading it while it's still a blank placeholder used to look
+    // like "not following" and wrongly dropped accounts you DO follow.
+    const state = await ig.waitForFollowState();
+    if (state === "not-following") {
         logger.warn(
             `⏭️  ${userName}: you are not following them (already unfollowed / list stale) — skipping.`
         );
         return "already-not-following";
+    }
+    if (state === "unknown") {
+        // Button never became readable: do NOT assume anything. Check for a
+        // block, otherwise keep the account in the CSV to retry later.
+        if (await ig.isActionBlocked()) return "action-blocked";
+        logger.warn(
+            `❓ ${userName}: follow-button state unreadable — keeping to retry later.`
+        );
+        return "failed";
     }
 
     try {
@@ -719,7 +731,7 @@ export async function unfollow(page: Page) {
         .map(([, user]) => user);
     logger.info(`🔎 ${usersToUnfollow.length} account(s) marked for unfollow.`);
     logger.info(
-        `⚙️  Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/24h (effective unfollows only).`
+        `⚙️  Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective unfollows only).`
     );
 
     const unfollowedPath = path.resolve("data", "unfollowed.txt");
@@ -760,7 +772,19 @@ export async function unfollow(page: Page) {
         }
 
         const user = usersToUnfollow[i] as string;
-        const result = await unfollowUser(user, ig);
+        let result: UnfollowResult;
+        try {
+            result = await unfollowUser(user, ig);
+        } catch (err) {
+            // One account's navigation/DOM failure must never kill the whole
+            // run. Log it, keep it in the CSV ("failed"), and move on.
+            logger.error(
+                `❌ ${user}: unexpected error (${
+                    (err as Error).message.split("\n")[0]
+                }) — keeping for retry, continuing.`
+            );
+            result = "failed";
+        }
 
         // Action-blocked: do NOT advance and do NOT count it — back off for a
         // few hours and retry the same account.
@@ -848,9 +872,19 @@ async function followUser(
         throw err;
     }
 
-    if (await ig.isFollowing()) {
+    // Wait for a definitive button state (see unfollowUser for why) before
+    // deciding, so a half-rendered button never causes a wrong skip.
+    const state = await ig.waitForFollowState();
+    if (state === "following") {
         logger.warn(`⏭️  ${userName}: you already follow them — skipping.`);
         return "already-following";
+    }
+    if (state === "unknown") {
+        if (await ig.isActionBlocked()) return "action-blocked";
+        logger.warn(
+            `❓ ${userName}: follow-button state unreadable — keeping to retry later.`
+        );
+        return "failed";
     }
 
     await ig.clickFollow();
@@ -914,7 +948,7 @@ export async function followBack(page: Page) {
         .map(([, user]) => user);
     logger.info(`🔎 ${usersToFollow.length} account(s) marked to follow.`);
     logger.info(
-        `⚙️  Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/24h (effective follows only).`
+        `⚙️  Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective follows only).`
     );
 
     const followedPath = path.resolve("data", "followed.txt");
@@ -951,7 +985,17 @@ export async function followBack(page: Page) {
         }
 
         const user = usersToFollow[i] as string;
-        const result = await followUser(user, ig);
+        let result: FollowResult;
+        try {
+            result = await followUser(user, ig);
+        } catch (err) {
+            logger.error(
+                `❌ ${user}: unexpected error (${
+                    (err as Error).message.split("\n")[0]
+                }) — keeping for retry, continuing.`
+            );
+            result = "failed";
+        }
 
         if (result === "action-blocked") {
             blockSleeps++;

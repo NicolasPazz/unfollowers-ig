@@ -42,9 +42,10 @@ export const SELECTORS = {
     loadingSpinner:
         'svg[aria-label="Cargando..."], svg[aria-label="Loading..."]',
 
-    // Follow / unfollow controls on a profile page.
+    // Follow / unfollow controls on a profile page. The label is read from the
+    // button's own text (see followButtonLabel()), not a separate node, because
+    // Instagram nests and renders it inconsistently across profiles.
     followButton: "button._aswp",
-    followButtonLabel: "button._aswp div div._ap3a",
     unfollowConfirm:
         "div.html-div.xdj266r.x14z9mp.xat24cr.x1lziwak.xexx8yu.xyri2b.x18d9i69.x1c1uobl.x9f619.xjbqb8w.x78zum5.x15mokao.x1ga7v0g.x16uus16.xbiv7yw.x1uhb9sk.x1plvlek.xryxfnj.x1iyjqo2.x2lwn1j.xeuugli.xdt5ytf.xqjyukv.x1cy8zhl.x1oa3qoh.x1nhvcw1",
 

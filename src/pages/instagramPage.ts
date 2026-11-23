@@ -88,34 +88,86 @@ export class InstagramPage {
     // -------------------------------------------------------------- navigation
 
     // Ensures the session, then opens the profile and waits for it to load.
+    // Retries on a transient failure (notably Chrome's own network-error page,
+    // "chrome-error://…", from a momentary connectivity blip) so one hiccup no
+    // longer times out for two minutes and crashes the whole run.
     async openProfile(username: string): Promise<void> {
         await this.ensureSession();
-        await this.gotoProfile(username);
 
-        await Promise.race([
-            this.page.waitForURL(
-                new RegExp(`^https://www\\.instagram\\.com/${username}/?$`),
-                { timeout: 120000 }
-            ),
-            this.page.waitForRequest(
-                (req) =>
-                    req.method() === "GET" &&
-                    (/\/api\/v1\/web\/get_profile_pic_props\/[^/]+\/?$/i.test(
-                        req.url()
-                    ) ||
-                        /\/api\/v1\/web\/fxcal\/ig_sso_users\/?$/i.test(
-                            req.url()
-                        ) ||
-                        new RegExp(
-                            `^https://instagram\\.[^/]+/${username}/?$`,
-                            "i"
-                        ).test(req.url())),
-                { timeout: 120000 }
-            ),
-        ]);
+        const profileRe = new RegExp(
+            `^https://www\\.instagram\\.com/${username}/?$`
+        );
+        const attempts = 3;
 
-        logger.info("✅ Profile loaded");
-        await this.page.waitForTimeout(1000);
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+            await this.gotoProfile(username);
+
+            // Chrome landed on its network-error page: retry immediately rather
+            // than waiting out the whole navigation timeout.
+            if (/^chrome-error:/i.test(this.page.url())) {
+                if (attempt < attempts) {
+                    logger.warn(
+                        `⚠️  ${username}: Chrome network-error page (attempt ${attempt}/${attempts}); retrying...`
+                    );
+                    await this.page.waitForTimeout(2000);
+                    continue;
+                }
+                throw new Error(
+                    `Could not load ${username}: stuck on Chrome's network-error page.`
+                );
+            }
+
+            try {
+                await Promise.race([
+                    this.page.waitForURL(profileRe, { timeout: 45000 }),
+                    this.page.waitForRequest(
+                        (req) =>
+                            req.method() === "GET" &&
+                            (/\/api\/v1\/web\/get_profile_pic_props\/[^/]+\/?$/i.test(
+                                req.url()
+                            ) ||
+                                /\/api\/v1\/web\/fxcal\/ig_sso_users\/?$/i.test(
+                                    req.url()
+                                ) ||
+                                new RegExp(
+                                    `^https://instagram\\.[^/]+/${username}/?$`,
+                                    "i"
+                                ).test(req.url())),
+                        { timeout: 45000 }
+                    ),
+                ]);
+            } catch (err) {
+                if (attempt < attempts) {
+                    logger.warn(
+                        `⚠️  ${username}: load attempt ${attempt}/${attempts} failed (${
+                            (err as Error).message.split("\n")[0]
+                        }); retrying...`
+                    );
+                    await this.page.waitForTimeout(2000);
+                    continue;
+                }
+                throw err;
+            }
+
+            // The race can resolve while Chrome is still on its error page;
+            // treat that as a failed attempt too.
+            if (/^chrome-error:/i.test(this.page.url())) {
+                if (attempt < attempts) {
+                    logger.warn(
+                        `⚠️  ${username}: Chrome network-error page (attempt ${attempt}/${attempts}); retrying...`
+                    );
+                    await this.page.waitForTimeout(2000);
+                    continue;
+                }
+                throw new Error(
+                    `Could not load ${username}: stuck on Chrome's network-error page.`
+                );
+            }
+
+            logger.info("✅ Profile loaded");
+            await this.page.waitForTimeout(1000);
+            return;
+        }
     }
 
     // Plain navigation to a profile (no waits). Used for background preloading.
@@ -402,12 +454,33 @@ export class InstagramPage {
     // that poll it never crash.
     async followButtonLabel(): Promise<string> {
         try {
-            return (
-                (await this.page
-                    .locator(SELECTORS.followButtonLabel)
-                    .first()
-                    .textContent({ timeout: 3000 })) ?? ""
-            ).trim();
+            // Instagram renders MORE THAN ONE `button._aswp` on a profile: the
+            // real follow button AND others (notably the bio's external-link
+            // button, e.g. "coarmi.com.ar y 1 más", which comes FIRST in the
+            // DOM). So don't just take the first — scan them all and return the
+            // one whose text is an actual follow-state word (Siguiendo / Seguir
+            // / Solicitado / …). innerText is used on purpose (it excludes the
+            // hidden <svg><title> and skips display:none placeholder copies).
+            return await this.page.evaluate(
+                ({ sel, followingSrc, notFollowingSrc }) => {
+                    const following = new RegExp(followingSrc, "i");
+                    const notFollowing = new RegExp(notFollowingSrc, "i");
+                    const btns = Array.from(
+                        document.querySelectorAll<HTMLElement>(sel)
+                    );
+                    for (const b of btns) {
+                        const t = (b.innerText || "").trim();
+                        if (t && (following.test(t) || notFollowing.test(t)))
+                            return t;
+                    }
+                    return "";
+                },
+                {
+                    sel: SELECTORS.followButton,
+                    followingSrc: TEXT.following.source,
+                    notFollowingSrc: TEXT.notFollowing.source,
+                }
+            );
         } catch {
             return "";
         }
@@ -420,16 +493,51 @@ export class InstagramPage {
         return TEXT.following.test(await this.followButtonLabel());
     }
 
-    // Opens the follow-button menu and confirms the unfollow action.
+    // Waits until the follow button shows a DEFINITIVE label — a following
+    // state ("Siguiendo"/"Requested") or a not-following state ("Seguir") —
+    // instead of reading it once while it's still a blank placeholder. Right
+    // after a profile loads Instagram paints an empty button for a beat, and
+    // reading it too early wrongly looked like "not following" (which then
+    // dropped the account from the CSV as a false "already-not-following").
+    // Returns the settled state, or "unknown" if it never became readable
+    // within timeoutMs — callers must NOT assume anything from "unknown".
+    async waitForFollowState(
+        timeoutMs = 15000
+    ): Promise<"following" | "not-following" | "unknown"> {
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+            const label = await this.followButtonLabel();
+            if (label) {
+                if (TEXT.following.test(label)) return "following";
+                if (TEXT.notFollowing.test(label)) return "not-following";
+            }
+            if (Date.now() >= deadline) return "unknown";
+            await this.page.waitForTimeout(500);
+        }
+    }
+
+    // The real follow button to act on: the `button._aswp` whose text is a
+    // follow-state word (`matcher`). Other `button._aswp` on the page — above
+    // all the bio's external-link button — must NOT be clicked, so we filter by
+    // text instead of taking `.first()`.
+    private followButton(matcher: RegExp) {
+        return this.page
+            .locator(SELECTORS.followButton)
+            .filter({ hasText: matcher })
+            .first();
+    }
+
+    // Opens the follow-button menu and confirms the unfollow action. Targets
+    // the button currently showing a following-state label.
     async clickUnfollow(): Promise<void> {
-        await this.page.click(SELECTORS.followButton);
+        await this.followButton(TEXT.following).click();
         await this.page.waitForSelector(SELECTORS.unfollowConfirm);
         await this.page.locator(SELECTORS.unfollowConfirm).last().click();
     }
 
-    // Clicks the "Follow" button. Following has no confirmation dialog.
+    // Clicks the "Follow"/"Seguir" button. Following has no confirmation dialog.
     async clickFollow(): Promise<void> {
-        await this.page.click(SELECTORS.followButton);
+        await this.followButton(TEXT.notFollowing).click();
     }
 
     // Instagram shows NO popup after follow/unfollow — the button simply flips
