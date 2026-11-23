@@ -8,6 +8,40 @@ export const MAX_PER_DAY = Number(process.env.MAX_PER_DAY);
 export const MAX_PER_HOUR = Number(process.env.MAX_PER_HOUR);
 
 // ---------------------------------------------------------------------------
+//  Interaction timing
+//
+//  Every timeout / retry / poll interval used when driving the Instagram page
+//  lives here (milliseconds unless noted), so tuning the automation's patience
+//  never means hunting for magic numbers across the Page Object. Instagram's
+//  markup lives in selectors.ts; its *timing* lives here.
+// ---------------------------------------------------------------------------
+export const TIMING = {
+    // Session
+    loginFormWaitMs: 4000, // wait for the login form before deciding "logged out"
+    sessionSettleMs: 2000, // pause after loading home so the session can settle
+
+    // Profile navigation
+    profileLoadTimeoutMs: 45000, // per-attempt wait for a profile to finish loading
+    profileLoadAttempts: 3, // retries on a transient / Chrome-error load failure
+    loadRetryBackoffMs: 2000, // pause between load attempts
+    profileSettleMs: 1000, // pause after a profile loads before reading it
+
+    // Follow / unfollow button
+    followStateTimeoutMs: 15000, // wait for the button to settle into a definite state
+    actionConfirmTimeoutMs: 20000, // wait for the button to flip after a (un)follow
+    buttonPollIntervalMs: 500, // how often to re-read the button while polling
+
+    // Followers / following list scraping
+    listWaitMs: 30000, // wait for a list link / its first rows to appear
+    listModalSettleMs: 1500, // pause after opening a list modal
+    scrollStepMs: 800, // pause after each scroll-to-bottom step
+    scrollJiggleMs: 300, // pause after a "jiggle" nudge that re-triggers loading
+    scrollEndSettleMs: 1000, // pause after reaching the end of a list
+    scrollStableRounds: 8, // consecutive no-change rounds that mean "done"
+    scrollMaxRounds: 6000, // hard safety cap on scroll iterations
+} as const;
+
+// ---------------------------------------------------------------------------
 //  Session
 //
 //  The program never logs in (Instagram blocks logins from automated browsers).

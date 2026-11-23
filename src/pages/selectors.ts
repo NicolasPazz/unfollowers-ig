@@ -23,7 +23,12 @@ export const SELECTORS = {
     followingLink:
         'a[role="link"]:has-text("seguidos"), a[role="link"]:has-text("following")',
 
-    // The followers/following modal root.
+    // Any modal/dialog root. Used both for the followers/following list and to
+    // detect Instagram's "Action Blocked" dialog.
+    dialog: 'div[role="dialog"]',
+
+    // The followers/following modal root (same element as `dialog`, named for
+    // the list-scraping call sites).
     listDialog: 'div[role="dialog"]',
 
     // Profile links inside the modal (each row has two with the same href: the
@@ -36,6 +41,10 @@ export const SELECTORS = {
     // rate-limited "Suggestions" fallback). Used to read one row at a time so we
     // can skip suggestion rows by their subtitle text.
     listRow: 'div[role="dialog"] div.x1qnrgzn',
+
+    // A profile link inside a single list row (read relative to that row, hence
+    // no dialog prefix). Its href is the stable source of each username.
+    listRowLink: 'a[role="link"][href^="/"]',
 
     // Loading spinner shown while the list is still fetching more rows.
     // aria-label is localized, so match both Spanish and English UIs.

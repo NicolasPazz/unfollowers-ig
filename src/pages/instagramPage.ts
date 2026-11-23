@@ -1,7 +1,7 @@
 import { Page } from "playwright";
 import fs from "fs";
 import { logger } from "../logger.ts";
-import { COOKIES_PATH } from "../config.ts";
+import { COOKIES_PATH, TIMING } from "../config.ts";
 import { SELECTORS, TEXT, IG } from "./selectors.ts";
 
 // Thrown when Instagram rate-limits the followers/following list (HTTP 429 on a
@@ -48,7 +48,7 @@ export class InstagramPage {
             await this.page
                 .locator(SELECTORS.loggedOut)
                 .first()
-                .waitFor({ state: "visible", timeout: 4000 });
+                .waitFor({ state: "visible", timeout: TIMING.loginFormWaitMs });
             return false;
         } catch {
             return true;
@@ -71,7 +71,7 @@ export class InstagramPage {
         await this.page.context().addCookies(cookies);
 
         await this.page.goto(IG.home, { waitUntil: "domcontentloaded" });
-        await this.page.waitForTimeout(2000);
+        await this.page.waitForTimeout(TIMING.sessionSettleMs);
 
         if (await this.isLoggedIn()) {
             logger.info("✅ Valid session (cookies accepted).");
@@ -97,7 +97,7 @@ export class InstagramPage {
         const profileRe = new RegExp(
             `^https://www\\.instagram\\.com/${username}/?$`
         );
-        const attempts = 3;
+        const attempts = TIMING.profileLoadAttempts;
 
         for (let attempt = 1; attempt <= attempts; attempt++) {
             await this.gotoProfile(username);
@@ -109,7 +109,7 @@ export class InstagramPage {
                     logger.warn(
                         `⚠️  ${username}: Chrome network-error page (attempt ${attempt}/${attempts}); retrying...`
                     );
-                    await this.page.waitForTimeout(2000);
+                    await this.page.waitForTimeout(TIMING.loadRetryBackoffMs);
                     continue;
                 }
                 throw new Error(
@@ -119,7 +119,9 @@ export class InstagramPage {
 
             try {
                 await Promise.race([
-                    this.page.waitForURL(profileRe, { timeout: 45000 }),
+                    this.page.waitForURL(profileRe, {
+                        timeout: TIMING.profileLoadTimeoutMs,
+                    }),
                     this.page.waitForRequest(
                         (req) =>
                             req.method() === "GET" &&
@@ -133,7 +135,7 @@ export class InstagramPage {
                                     `^https://instagram\\.[^/]+/${username}/?$`,
                                     "i"
                                 ).test(req.url())),
-                        { timeout: 45000 }
+                        { timeout: TIMING.profileLoadTimeoutMs }
                     ),
                 ]);
             } catch (err) {
@@ -143,7 +145,7 @@ export class InstagramPage {
                             (err as Error).message.split("\n")[0]
                         }); retrying...`
                     );
-                    await this.page.waitForTimeout(2000);
+                    await this.page.waitForTimeout(TIMING.loadRetryBackoffMs);
                     continue;
                 }
                 throw err;
@@ -156,7 +158,7 @@ export class InstagramPage {
                     logger.warn(
                         `⚠️  ${username}: Chrome network-error page (attempt ${attempt}/${attempts}); retrying...`
                     );
-                    await this.page.waitForTimeout(2000);
+                    await this.page.waitForTimeout(TIMING.loadRetryBackoffMs);
                     continue;
                 }
                 throw new Error(
@@ -165,7 +167,7 @@ export class InstagramPage {
             }
 
             logger.info("✅ Profile loaded");
-            await this.page.waitForTimeout(1000);
+            await this.page.waitForTimeout(TIMING.profileSettleMs);
             return;
         }
     }
@@ -227,13 +229,13 @@ export class InstagramPage {
     // (usernames come from each row's href), so we ignore friendships 429s
     // entirely and decide purely from the fallback UI text + per-row filtering.
     private async openListModal(linkSelector: string): Promise<void> {
-        await this.page.waitForSelector(linkSelector, { timeout: 30000 });
+        await this.page.waitForSelector(linkSelector, { timeout: TIMING.listWaitMs });
         await this.page.click(linkSelector);
         // Wait for the modal's first rows (or the suggestions fallback).
         await this.page
-            .waitForSelector(SELECTORS.listUsernameLinks, { timeout: 30000 })
+            .waitForSelector(SELECTORS.listUsernameLinks, { timeout: TIMING.listWaitMs })
             .catch(() => {});
-        await this.page.waitForTimeout(1500);
+        await this.page.waitForTimeout(TIMING.listModalSettleMs);
 
         // Real fallback signal: the empty-state text ("Aquí verás a todas las
         // personas…") that Instagram shows INSTEAD of the real list when it
@@ -275,7 +277,7 @@ export class InstagramPage {
 
         // Wait for the modal and its first rows to render.
         await this.page.waitForSelector(SELECTORS.listUsernameLinks, {
-            timeout: 30000,
+            timeout: TIMING.listWaitMs,
         });
 
         // Scrolls the dialog's real scrollable element to the bottom and reports
@@ -308,17 +310,17 @@ export class InstagramPage {
 
         let lastCount = -1;
         let stableRounds = 0;
-        const REQUIRED_STABLE = 8; // ~8 s of no change at the bottom = done
+        const REQUIRED_STABLE = TIMING.scrollStableRounds;
 
-        for (let i = 0; i < 6000; i++) {
+        for (let i = 0; i < TIMING.scrollMaxRounds; i++) {
             // Every few stalled rounds, jiggle up then back down to wake up
             // Instagram's loader instead of sitting pinned at the bottom.
             if (stableRounds > 0 && stableRounds % 3 === 0) {
                 await scrollStep(true);
-                await this.page.waitForTimeout(300);
+                await this.page.waitForTimeout(TIMING.scrollJiggleMs);
             }
             const atBottom = await scrollStep(false);
-            await this.page.waitForTimeout(800);
+            await this.page.waitForTimeout(TIMING.scrollStepMs);
 
             // Capture whatever rows are currently in the DOM BEFORE Instagram
             // recycles them out of the virtualized list. The union across steps
@@ -355,7 +357,7 @@ export class InstagramPage {
                 logger.info(
                     `✅ Reached end of scroll (${captured} unique accounts captured, ${count} rows in DOM)`
                 );
-                await this.page.waitForTimeout(1000);
+                await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
                 return;
             }
         }
@@ -396,7 +398,7 @@ export class InstagramPage {
             },
             {
                 rowSel: SELECTORS.listRow,
-                linkSel: 'a[role="link"][href^="/"]',
+                linkSel: SELECTORS.listRowLink,
                 suggestionSrc: TEXT.suggestionRow.source,
             }
         );
@@ -442,7 +444,7 @@ export class InstagramPage {
     // dialog. The caller must stop acting and back off when this is true.
     async isActionBlocked(): Promise<boolean> {
         const texts = await this.page
-            .locator('div[role="dialog"]')
+            .locator(SELECTORS.dialog)
             .allInnerTexts()
             .catch(() => [] as string[]);
         return texts.some((t) => TEXT.actionBlocked.test(t));
@@ -502,7 +504,7 @@ export class InstagramPage {
     // Returns the settled state, or "unknown" if it never became readable
     // within timeoutMs — callers must NOT assume anything from "unknown".
     async waitForFollowState(
-        timeoutMs = 15000
+        timeoutMs = TIMING.followStateTimeoutMs
     ): Promise<"following" | "not-following" | "unknown"> {
         const deadline = Date.now() + timeoutMs;
         for (;;) {
@@ -512,7 +514,7 @@ export class InstagramPage {
                 if (TEXT.notFollowing.test(label)) return "not-following";
             }
             if (Date.now() >= deadline) return "unknown";
-            await this.page.waitForTimeout(500);
+            await this.page.waitForTimeout(TIMING.buttonPollIntervalMs);
         }
     }
 
@@ -552,18 +554,18 @@ export class InstagramPage {
             const label = await this.followButtonLabel();
             if (label && matcher.test(label)) return true;
             if (Date.now() >= deadline) return false;
-            await this.page.waitForTimeout(500);
+            await this.page.waitForTimeout(TIMING.buttonPollIntervalMs);
         }
     }
 
     // Confirms an unfollow took effect: button flipped to "Follow"/"Seguir".
-    async waitUntilNotFollowing(timeoutMs = 20000): Promise<boolean> {
+    async waitUntilNotFollowing(timeoutMs = TIMING.actionConfirmTimeoutMs): Promise<boolean> {
         return this.waitForButtonState(TEXT.notFollowing, timeoutMs);
     }
 
     // Confirms a follow took effect: button flipped to "Following"/"Siguiendo"
     // (or "Requested"/"Solicitado" for private accounts).
-    async waitUntilFollowing(timeoutMs = 20000): Promise<boolean> {
+    async waitUntilFollowing(timeoutMs = TIMING.actionConfirmTimeoutMs): Promise<boolean> {
         return this.waitForButtonState(TEXT.following, timeoutMs);
     }
 }
