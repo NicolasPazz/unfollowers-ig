@@ -74,7 +74,6 @@ export class InstagramPage {
         await this.page.waitForTimeout(TIMING.sessionSettleMs);
 
         if (await this.isLoggedIn()) {
-            logger.info("Valid session (cookies accepted).");
             return;
         }
 
@@ -166,7 +165,6 @@ export class InstagramPage {
                 );
             }
 
-            logger.info("Profile loaded");
             await this.page.waitForTimeout(TIMING.profileSettleMs);
             return;
         }

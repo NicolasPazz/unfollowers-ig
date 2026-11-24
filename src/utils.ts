@@ -528,25 +528,17 @@ async function runFullScan(
         const p = path.resolve("data", f);
         if (fs.existsSync(p)) fs.writeFileSync(p, "", "utf-8");
     }
-    logger.info("Starting a fresh check of who follows you and who you follow.");
+    logger.info("Updating your lists. This can take a few minutes - let it run.");
 
     // Ground truth: the counts on the profile header. Used as per-list targets.
     const ig = new InstagramPage(page);
     await ig.openProfile(username);
     const target = await ig.declaredCounts();
-    logger.info(
-        `Profile shows ${target.followers ?? "?"} followers and ` +
-            `${target.following ?? "?"} following. Each list stops scraping once ` +
-            `it reaches its number (prevents collecting "suggested" junk).`
-    );
-
-    logger.info(
-        `Full scan started. The followers -> following -> unfollowers cycle ` +
-            `REPEATS on purpose until both lists reach the profile counts (or ` +
-            `${requiredStableRounds} empty rounds; safety cap ${maxRounds} rounds). ` +
-            `There is a ${Math.round(cooldownMs / 1000)}s pause between rounds to ` +
-            `avoid the 429 rate-limit. This is NOT a freeze - watch the totals below.`
-    );
+    if (target.followers != null && target.following != null) {
+        logger.info(
+            `You have ${target.followers} followers and ${target.following} following.`
+        );
+    }
 
     let zeroRounds = 0;
     let round = 0;
@@ -560,144 +552,87 @@ async function runFullScan(
         round < maxRounds
     ) {
         round++;
-        logger.info(`\n===== Round ${round}/${maxRounds} =====`);
 
         let fAdded = 0;
         let gAdded = 0;
         try {
-            if (doneFollowers) {
-                logger.info(
-                    `Round ${round}: followers already complete, skipping.`
-                );
-            } else {
-                logger.info(`Round ${round}: scraping followers...`);
+            if (!doneFollowers) {
                 fAdded = await getFollowers(page, username);
                 const size = readUserSet("followers.txt").size;
                 if (categoryComplete(size, target.followers)) {
                     doneFollowers = true;
-                    logger.info(
-                        `Followers complete (${size}${
-                            target.followers != null
-                                ? `/${target.followers}`
-                                : ""
-                        }); will not scrape them again.`
-                    );
+                    logger.info("Got all your followers.");
                 }
             }
 
-            if (doneFollowing) {
-                logger.info(
-                    `Round ${round}: following already complete, skipping.`
-                );
-            } else {
-                logger.info(`Round ${round}: scraping following...`);
+            if (!doneFollowing) {
                 gAdded = await getFollowing(page, username);
                 const size = readUserSet("following.txt").size;
                 if (categoryComplete(size, target.following)) {
                     doneFollowing = true;
-                    logger.info(
-                        `Following complete (${size}${
-                            target.following != null
-                                ? `/${target.following}`
-                                : ""
-                        }); will not scrape them again.`
-                    );
+                    logger.info("Got everyone you follow.");
                 }
             }
         } catch (err) {
             if (err instanceof RateLimitError) {
                 rateLimited = true;
                 logger.warn(
-                    `Round ${round}: ${err.message} Stopping the scan now so ` +
-                        `Instagram's "Suggestions" don't contaminate your lists. ` +
-                        `Wait a while (minutes to a few hours) and run option 4 again.`
+                    "Instagram is limiting requests right now, so I stopped to " +
+                        "avoid messing up your lists. Try the update again in a while."
                 );
                 break;
             }
             throw err;
         }
 
-        logger.info(`Round ${round}: computing unfollowers...`);
         // prune=false: the snapshot is still partial mid-scan, so dropping
         // stale decisions now could remove keeps wrongly. Prune after a clean
         // finish only (see scrapeUntilStable).
-        const uAdded = await getUnfollowers(false);
+        await getUnfollowers(false);
 
         // The stop counter looks ONLY at the lists that still haven't reached
-        // their target (the ones actually being scraped this round). Unfollowers
-        // are derived, so they don't count. A list that is already complete
-        // contributes 0 because it is skipped. If every still-incomplete list
-        // added nothing new this round, it's an "empty round".
+        // their target (the ones actually being scraped this round). A list that
+        // is already complete contributes 0 because it is skipped. If every
+        // still-incomplete list added nothing new this round, it's an "empty round".
         const activeNew = fAdded + gAdded;
         zeroRounds = activeNew === 0 ? zeroRounds + 1 : 0;
-
-        logger.info(
-            `Round ${round} result: +${fAdded} followers, +${gAdded} following, ` +
-                `+${uAdded} unfollowers. Consecutive empty rounds (incomplete lists): ` +
-                `${zeroRounds}/${requiredStableRounds}.`
-        );
 
         const willRunAnother =
             !(doneFollowers && doneFollowing) &&
             zeroRounds < requiredStableRounds &&
             round < maxRounds;
 
-        if (willRunAnother) {
-            if (cooldownMs > 0) {
-                logger.info(
-                    `Not done yet. Waiting ${Math.round(
-                        cooldownMs / 1000
-                    )}s before the next round to avoid Instagram's 429 rate-limit ` +
-                        `(spacing out requests). Not a freeze - the next round starts after this.`
-                );
-                await page.waitForTimeout(cooldownMs);
-            } else {
-                logger.info(
-                    `Not done yet, another round will run. Expected, not a loop bug.`
-                );
-            }
+        if (willRunAnother && cooldownMs > 0) {
+            logger.info("Working... (pausing briefly to stay under Instagram's limits)");
+            await page.waitForTimeout(cooldownMs);
         }
     }
 
     if (rateLimited) {
-        logger.warn(
-            `Scan cancelled after ${round} rounds due to Instagram rate-limiting. ` +
-                `The data kept is whatever loaded cleanly before the 429.`
-        );
+        // message already shown above when it happened
     } else if (doneFollowers && doneFollowing) {
-        logger.info(
-            `Full scan complete after ${round} rounds: both lists reached their targets.`
-        );
+        logger.info("Done - got your full followers and following lists.");
     } else if (zeroRounds >= requiredStableRounds) {
-        logger.info(
-            `Full scan stopped after ${round} rounds: the lists that hadn't ` +
-                `reached their target added nothing new for ${requiredStableRounds} ` +
-                `rounds in a row.`
-        );
+        logger.info("Done checking (the lists stopped changing).");
     } else {
         logger.warn(
-            `Stopped at the ${maxRounds}-round safety cap. Raise maxRounds and ` +
-                `run again if the counts below don't match.`
+            "Stopped at a safety limit; some accounts may be missing. Run the update again to fill the gaps."
         );
     }
 
-    // Cross-check collected totals against the profile counts read up front.
+    // If we collected noticeably fewer than the profile shows, tell the user so
+    // they can run it again - but only as a plain heads-up, not internals.
     const savedFollowers = readUserSet("followers.txt").size;
     const savedFollowing = readUserSet("following.txt").size;
-    const check = (label: string, saved: number, shown: number | null) => {
-        if (shown == null) {
-            logger.warn(`Could not read the ${label} count to verify.`);
-        } else if (saved !== shown) {
+    const note = (label: string, saved: number, shown: number | null) => {
+        if (shown != null && saved < shown) {
             logger.warn(
-                `${label} mismatch: collected ${saved} but the profile shows ${shown} ` +
-                    `(off by ${Math.abs(shown - saved)}). Run option 4 again to try to fill the gap.`
+                `Heads up: got ${saved} of ${shown} ${label}; run the update again to catch the rest.`
             );
-        } else {
-            logger.info(`${label} match: ${saved} = profile's ${shown}.`);
         }
     };
-    check("Followers", savedFollowers, target.followers);
-    check("Following", savedFollowing, target.following);
+    note("followers", savedFollowers, target.followers);
+    note("following", savedFollowing, target.following);
 
     // "Finished well" = stopped for a good reason (complete or stabilised), not
     // because Instagram rate-limited us or we hit the safety cap mid-collection.

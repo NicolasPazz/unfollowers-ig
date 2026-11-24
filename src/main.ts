@@ -34,14 +34,13 @@ function refreshCookies(): void {
     const exportPath = path.join(projectRoot, "browser-cookies.json");
     if (!fs.existsSync(exportPath)) return;
     try {
-        console.log("Converting browser-cookies.json -> cookies.json ...");
         execSync("node convert-cookies.mjs", {
             cwd: projectRoot,
             stdio: "inherit",
         });
     } catch {
         console.warn(
-            "Cookie conversion failed; using the existing cookies.json if present."
+            "Could not refresh your saved session; using the existing one if present."
         );
     }
 }

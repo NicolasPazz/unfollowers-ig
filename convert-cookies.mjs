@@ -18,9 +18,9 @@ const INPUT = path.resolve(__dirname, "browser-cookies.json");
 const OUTPUT = path.resolve(__dirname, "cookies.json");
 
 if (!fs.existsSync(INPUT)) {
-    console.error(`❌ Could not find ${INPUT}`);
+    console.error(`Could not find ${INPUT}`);
     console.error(
-        "   Export your Instagram cookies with Cookie-Editor and save them there."
+        "Export your Instagram cookies with Cookie-Editor and save them there."
     );
     process.exit(1);
 }
@@ -64,16 +64,15 @@ const cookies = source
     });
 
 if (cookies.length === 0) {
-    console.error("❌ No instagram.com cookies found in the export.");
+    console.error("No instagram.com cookies found in the export.");
     process.exit(1);
 }
 
 fs.writeFileSync(OUTPUT, JSON.stringify(cookies, null, 2));
 
-const hasSession = cookies.some((c) => c.name === "sessionid");
-console.log(`✅ Wrote ${cookies.length} cookies to ${OUTPUT}`);
-console.log(
-    hasSession
-        ? "✅ Includes 'sessionid' (the main session cookie)."
-        : "⚠️  WARNING: no 'sessionid' found. Make sure you exported while logged in."
-);
+// Silent on success; only speak up if the one cookie that matters is missing.
+if (!cookies.some((c) => c.name === "sessionid")) {
+    console.error(
+        "Warning: no session cookie found. Export your cookies again while logged in to Instagram."
+    );
+}
