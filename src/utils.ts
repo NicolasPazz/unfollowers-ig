@@ -102,6 +102,113 @@ function pruneKeepFileAgainstFollowing(): string[] {
     return removed;
 }
 
+// ---------------------------------------------------------------------------
+//  Backups: protect the good snapshot when a destructive scan is interrupted
+//
+//  Option 4 (scrapeUntilStable) CLEARS followers.txt / following.txt to take a
+//  fresh snapshot and rebuilds the candidate CSVs. If the program is cut off or
+//  rate-limited mid-scan, those files are left PARTIAL and the previous good
+//  data is gone. So before a destructive scan we copy the current good files
+//  into data/backups/<timestamp>/, and the live files are only kept as the new
+//  snapshot when the scan finished well — otherwise they are restored. The
+//  partial scrape is discarded (it's incomplete anyway); the backup survives.
+// ---------------------------------------------------------------------------
+
+// Where backups live, and how many timestamped snapshots to keep around.
+const BACKUP_DIR = "backups";
+const MAX_BACKUPS = 10;
+
+// Files that together make up a "good snapshot" worth protecting as a unit.
+const SNAPSHOT_FILES = [
+    "followers.txt",
+    "following.txt",
+    "unfollowers.csv",
+    "to_follow.csv",
+    KEEP_FILE,
+    SKIP_FILE,
+];
+
+// Append-only log of decisions (kept / skipped) that a regeneration pruned, so
+// a wrong prune can always be recovered by hand.
+const REMOVED_DECISIONS_LOG = "removed_decisions.log";
+
+// A filesystem-safe timestamp like 2026-11-24_15-42-07.
+function backupStamp(): string {
+    return new Date()
+        .toISOString()
+        .replace(/\..+$/, "")
+        .replace(/:/g, "-")
+        .replace("T", "_");
+}
+
+// Copies the current snapshot files into data/backups/<stamp>/ and returns that
+// directory (or null if there was nothing to back up). Missing files are
+// skipped so a first-ever run with no data simply backs nothing up.
+function backupSnapshot(): string | null {
+    const stamp = backupStamp();
+    const dir = path.resolve("data", BACKUP_DIR, stamp);
+    let copied = 0;
+    for (const f of SNAPSHOT_FILES) {
+        const src = path.resolve("data", f);
+        if (!fs.existsSync(src)) continue;
+        fs.mkdirSync(dir, { recursive: true });
+        fs.copyFileSync(src, path.resolve(dir, f));
+        copied++;
+    }
+    if (!copied) return null;
+    logger.info(
+        `🗄️  Backed up ${copied} file(s) to data/${BACKUP_DIR}/${stamp}/ before the scan.`
+    );
+    pruneOldBackups();
+    return dir;
+}
+
+// Restores every file saved in a backup dir back over data/, used when a scan
+// did not finish cleanly so the last good snapshot is never lost.
+function restoreSnapshot(dir: string): void {
+    let restored = 0;
+    for (const f of SNAPSHOT_FILES) {
+        const src = path.resolve(dir, f);
+        if (!fs.existsSync(src)) continue;
+        fs.copyFileSync(src, path.resolve("data", f));
+        restored++;
+    }
+    logger.warn(
+        `♻️  Scan did not finish cleanly — restored ${restored} file(s) from the ` +
+            `previous good snapshot (data/${BACKUP_DIR}/${path.basename(dir)}/). ` +
+            `Your data is unchanged; run option 4 again when you can.`
+    );
+}
+
+// Keeps only the newest MAX_BACKUPS snapshot directories so backups never grow
+// without bound. Names are timestamps, so a lexical sort is chronological.
+function pruneOldBackups(): void {
+    const root = path.resolve("data", BACKUP_DIR);
+    if (!fs.existsSync(root)) return;
+    const dirs = fs
+        .readdirSync(root, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort();
+    for (const name of dirs.slice(0, Math.max(0, dirs.length - MAX_BACKUPS))) {
+        fs.rmSync(path.resolve(root, name), { recursive: true, force: true });
+    }
+}
+
+// Append the usernames a regeneration pruned from a decision file to the
+// recovery log, with a timestamp and which list they came from.
+function logRemovedDecisions(decisionFile: string, removed: string[]): void {
+    if (!removed.length) return;
+    const p = path.resolve("data", BACKUP_DIR, REMOVED_DECISIONS_LOG);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const stamp = new Date().toISOString();
+    fs.appendFileSync(
+        p,
+        removed.map((u) => `${stamp}\t${decisionFile}\t${u}`).join("\n") + "\n",
+        "utf-8"
+    );
+}
+
 // Usernames currently present in column 2 of a review CSV.
 function readCsvUsernames(csvPath: string): Set<string> {
     if (!fs.existsSync(csvPath)) return new Set();
@@ -187,7 +294,12 @@ interface CandidateSpec {
     compute: (following: Set<string>, followers: Set<string>) => string[];
 }
 
-function regenerateCandidates(spec: CandidateSpec): number {
+// `prune` controls whether stale decisions (keeps/skips that are no longer
+// candidates) are dropped. It must be FALSE while the followers/following
+// snapshot is still partial (e.g. mid-scan in option 4): on partial data an
+// account you still follow can look like "no longer a candidate" and get a
+// real decision wrongly removed. Prune only once the snapshot is complete.
+function regenerateCandidates(spec: CandidateSpec, prune = true): number {
     const followingPath = path.resolve("data", "following.txt");
     const followersPath = path.resolve("data", "followers.txt");
     if (!fs.existsSync(followingPath) || !fs.existsSync(followersPath)) {
@@ -228,7 +340,12 @@ function regenerateCandidates(spec: CandidateSpec): number {
     // stale decisions forever. Guarded so an empty/partial snapshot (which would
     // make candidateSet bogus) never wipes your decisions.
     const prunedDecisions: string[] = [];
-    if (following.size > 0 && followers.size > 0 && candidateSet.size > 0) {
+    if (
+        prune &&
+        following.size > 0 &&
+        followers.size > 0 &&
+        candidateSet.size > 0
+    ) {
         for (const u of [...decided]) {
             if (!candidateSet.has(u)) {
                 decided.delete(u);
@@ -236,6 +353,9 @@ function regenerateCandidates(spec: CandidateSpec): number {
             }
         }
     }
+    // Never silently lose a decision: back up whatever we're about to drop so a
+    // wrong prune is always recoverable from data/backups/.
+    logRemovedDecisions(spec.decisionFile, prunedDecisions);
     writeUserSet(spec.decisionFile, decided);
 
     // Rebuild the CSV fresh: false if the user is in the decision file, else true.
@@ -267,14 +387,17 @@ function regenerateCandidates(spec: CandidateSpec): number {
 
 // Accounts you follow who don't follow you back (following − followers).
 // Returns how many NEW unfollowers appeared vs the previous CSV.
-export async function getUnfollowers(): Promise<number> {
-    return regenerateCandidates({
-        csvFile: "unfollowers.csv",
-        decisionFile: KEEP_FILE,
-        label: "kept / whitelisted",
-        compute: (following, followers) =>
-            [...following].filter((u) => !followers.has(u)),
-    });
+export async function getUnfollowers(prune = true): Promise<number> {
+    return regenerateCandidates(
+        {
+            csvFile: "unfollowers.csv",
+            decisionFile: KEEP_FILE,
+            label: "kept / whitelisted",
+            compute: (following, followers) =>
+                [...following].filter((u) => !followers.has(u)),
+        },
+        prune
+    );
 }
 
 // Knobs for the full-scan loop. All optional; sensible defaults below.
@@ -309,11 +432,18 @@ function categoryComplete(size: number, target: number | null): boolean {
 // both lists are complete, or after `requiredStableRounds` empty rounds, or at
 // the `maxRounds` safety cap. Verbose logging makes the repetition clearly
 // intentional, not a freeze.
-export async function scrapeUntilStable(
+//
+// Returns TRUE only if the scan finished well — it stopped because both lists
+// reached their targets or stabilised, NOT because Instagram rate-limited us or
+// we hit the safety cap. The caller uses this to decide whether to keep the new
+// snapshot or roll back to the backup. Decisions are NOT pruned here (prune =
+// false on the per-round getUnfollowers): on a partial snapshot that would drop
+// keeps wrongly. Pruning happens once, after a clean finish, in scrapeUntilStable.
+async function runFullScan(
     page: Page,
     username: string,
     options: ScrapeLoopOptions = {}
-) {
+): Promise<boolean> {
     const requiredStableRounds = options.requiredStableRounds ?? 2;
     const maxRounds = options.maxRounds ?? 10;
     const cooldownMs = options.cooldownBetweenRoundsMs ?? 75000;
@@ -413,7 +543,10 @@ export async function scrapeUntilStable(
         }
 
         logger.info(`🔁 Round ${round}: computing unfollowers...`);
-        const uAdded = await getUnfollowers();
+        // prune=false: the snapshot is still partial mid-scan, so dropping
+        // stale decisions now could remove keeps wrongly. Prune after a clean
+        // finish only (see scrapeUntilStable).
+        const uAdded = await getUnfollowers(false);
 
         // The stop counter looks ONLY at the lists that still haven't reached
         // their target (the ones actually being scraped this round). Unfollowers
@@ -490,19 +623,70 @@ export async function scrapeUntilStable(
     };
     check("Followers", savedFollowers, target.followers);
     check("Following", savedFollowing, target.following);
+
+    // "Finished well" = stopped for a good reason (complete or stabilised), not
+    // because Instagram rate-limited us or we hit the safety cap mid-collection.
+    return (
+        !rateLimited &&
+        (doneFollowers && doneFollowing || zeroRounds >= requiredStableRounds)
+    );
+}
+
+// Public entry point for option 4. Protects your data around the destructive
+// scan: it backs up the current good files first, runs the scan, and only KEEPS
+// the freshly-scraped files when the scan finished well. If the program is cut
+// off, rate-limited or errors out, the previous good snapshot is restored, so a
+// bad run never replaces good data with partial data. Only on a clean finish —
+// when followers/following are complete — does it prune stale keep/skip
+// decisions and rebuild BOTH candidate lists (unfollowers + to_follow).
+export async function scrapeUntilStable(
+    page: Page,
+    username: string,
+    options: ScrapeLoopOptions = {}
+) {
+    const backupDir = backupSnapshot();
+    let finishedWell = false;
+    try {
+        finishedWell = await runFullScan(page, username, options);
+        if (finishedWell) {
+            // Snapshot is complete: now it's safe to prune stale decisions and
+            // rebuild both candidate lists from the final followers/following.
+            logger.info(
+                "🧮 Scan finished well — rebuilding unfollowers + to_follow from the complete snapshot and pruning stale decisions..."
+            );
+            await getUnfollowers(true);
+            await getToFollow(true);
+            logger.info(
+                "✅ New snapshot committed (followers, following, unfollowers, to_follow)."
+            );
+        }
+    } finally {
+        if (!finishedWell) {
+            if (backupDir) {
+                restoreSnapshot(backupDir);
+            } else {
+                logger.warn(
+                    "⚠️ Scan did not finish cleanly and there was no previous snapshot to restore. The partial data is left in place."
+                );
+            }
+        }
+    }
 }
 
 // Opposite of getUnfollowers: accounts that follow you that you do NOT follow
 // back (followers − following). Regenerated fresh each run from the current
 // followers/following; your "skip" decisions survive via the skip file.
-export async function getToFollow(): Promise<number> {
-    return regenerateCandidates({
-        csvFile: "to_follow.csv",
-        decisionFile: SKIP_FILE,
-        label: "skipped",
-        compute: (following, followers) =>
-            [...followers].filter((u) => !following.has(u)),
-    });
+export async function getToFollow(prune = true): Promise<number> {
+    return regenerateCandidates(
+        {
+            csvFile: "to_follow.csv",
+            decisionFile: SKIP_FILE,
+            label: "skipped",
+            compute: (following, followers) =>
+                [...followers].filter((u) => !following.has(u)),
+        },
+        prune
+    );
 }
 
 // ---------------------------------------------------------------------------
