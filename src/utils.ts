@@ -585,10 +585,10 @@ async function runFullScan(
             throw err;
         }
 
-        // prune=false: the snapshot is still partial mid-scan, so dropping
-        // stale decisions now could remove keeps wrongly. Prune after a clean
-        // finish only (see scrapeUntilStable).
-        await getUnfollowers(false);
+        // NOTE: the candidate lists are NOT rebuilt here. Doing it mid-scan
+        // would rewrite them from a half-scraped "following" (showing bogus
+        // "no longer apply" counts) for no benefit - scrapeUntilStable rebuilds
+        // them once at the end, only if the scan finished cleanly.
 
         // The stop counter looks ONLY at the lists that still haven't reached
         // their target (the ones actually being scraped this round). A list that
