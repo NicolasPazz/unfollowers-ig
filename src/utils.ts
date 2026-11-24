@@ -196,10 +196,8 @@ function backupSnapshot(completed: boolean): string | null {
         JSON.stringify({ completed, at: new Date().toISOString() }, null, 2),
         "utf-8"
     );
-    logger.info(
-        `🗄️  Backed up ${copied} file(s) to data/${BACKUP_DIR}/${stamp}/ ` +
-            `(${completed ? "completed snapshot" : "pre-scan safety copy"}).`
-    );
+    // Intentionally silent: saving a safe copy is internal bookkeeping the user
+    // doesn't need to hear about. They only hear about outcomes (see callers).
     return dir;
 }
 
@@ -262,18 +260,15 @@ export function recoverBackups(): void {
     if (lock) {
         const restoreDir = lock.restoreDir ?? latestCompletedBackup();
         if (restoreDir && fs.existsSync(restoreDir)) {
-            const n = restoreSnapshot(restoreDir);
+            restoreSnapshot(restoreDir);
             logger.warn(
-                `♻️  A previous scan was interrupted (likely a hard kill). ` +
-                    `Restored ${n} file(s) from the last completed snapshot ` +
-                    `(data/${BACKUP_DIR}/${path.basename(restoreDir)}/). ` +
-                    `Your data is back to the last good state.`
+                "↩️  Your last update didn't finish, so your lists have been put " +
+                    "back to how they were before it. Run the update again whenever you want."
             );
         } else {
             logger.warn(
-                `⚠️ A previous scan was interrupted but there is no completed ` +
-                    `snapshot to restore from. The current files may be partial; ` +
-                    `run option 4 again to rebuild them.`
+                "⚠️  Your last update didn't finish and your lists may be incomplete. " +
+                    "Run the update again to rebuild them."
             );
         }
         clearScanLock();
@@ -340,8 +335,13 @@ function mergeUsernames(fileName: string, scraped: string[]): number {
         existing.length ? existing.join("\n") + "\n" : "",
         "utf-8"
     );
+    const who = fileName.includes("followers")
+        ? "followers"
+        : fileName.includes("following")
+        ? "following"
+        : fileName;
     logger.info(
-        `✅ ${fileName}: +${added} new (total ${existing.length}; this round saw ${scraped.length}).`
+        `✅ ${who}: ${added} new (${existing.length} so far).`
     );
     return added;
 }
@@ -376,7 +376,8 @@ export async function getFollowers(
 interface CandidateSpec {
     csvFile: string;
     decisionFile: string;
-    label: string; // what a "false" row means, e.g. "kept" / "skipped"
+    listName: string; // user-facing list name, e.g. "to-unfollow"
+    choiceName: string; // what keeping a row means to the user, e.g. "keep"
     compute: (following: Set<string>, followers: Set<string>) => string[];
 }
 
@@ -390,7 +391,7 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
     const followersPath = path.resolve("data", "followers.txt");
     if (!fs.existsSync(followingPath) || !fs.existsSync(followersPath)) {
         logger.error(
-            "❌ following.txt and followers.txt must exist. Run the corresponding options first."
+            '❌ I don\'t know who follows you / who you follow yet. Run "Update my lists" first.'
         );
         return 0;
     }
@@ -457,15 +458,14 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
 
     const added = candidates.filter((u) => !prev.has(u)).length;
     const removed = [...prev].filter((u) => !candidateSet.has(u)).length;
-    const falseCount = candidates.filter((u) => decided.has(u)).length;
     logger.info(
-        `✅ ${spec.csvFile}: ${candidates.length} total (+${added} new, -${removed} no longer apply); ` +
-            `${falseCount} marked false (${spec.label}).`
+        `✅ Your "${spec.listName}" list: ${candidates.length} account(s) ` +
+            `(${added} new, ${removed} no longer apply).`
     );
     if (prunedDecisions.length) {
         logger.info(
-            `🧽 Removed ${prunedDecisions.length} stale decision(s) from ${spec.decisionFile} ` +
-                `(no longer candidates): ${prunedDecisions.join(", ")}.`
+            `ℹ️  ${prunedDecisions.length} account(s) no longer apply, so I removed ` +
+                `them from your "${spec.choiceName}" choices: ${prunedDecisions.join(", ")}.`
         );
     }
     return added;
@@ -478,7 +478,8 @@ export async function getUnfollowers(prune = true): Promise<number> {
         {
             csvFile: "unfollowers.csv",
             decisionFile: KEEP_FILE,
-            label: "kept / whitelisted",
+            listName: "to-unfollow",
+            choiceName: "keep",
             compute: (following, followers) =>
                 [...following].filter((u) => !followers.has(u)),
         },
@@ -539,7 +540,7 @@ async function runFullScan(
         const p = path.resolve("data", f);
         if (fs.existsSync(p)) fs.writeFileSync(p, "", "utf-8");
     }
-    logger.info("🧹 Cleared followers.txt / following.txt for a fresh snapshot.");
+    logger.info("🔄 Starting a fresh check of who follows you and who you follow.");
 
     // Ground truth: the counts on the profile header. Used as per-list targets.
     const ig = new InstagramPage(page);
@@ -748,31 +749,24 @@ export async function scrapeUntilStable(
             // Snapshot is complete: now it's safe to prune stale decisions and
             // rebuild both candidate lists from the final followers/following,
             // then save this as a new COMPLETED backup.
-            logger.info(
-                "🧮 Scan finished well — rebuilding unfollowers + to_follow from the complete snapshot and pruning stale decisions..."
-            );
+            logger.info("✅ Update finished — refreshing your lists...");
             await getUnfollowers(true);
             await getToFollow(true);
             backupSnapshot(true);
-            logger.info(
-                "✅ New snapshot committed and backed up (followers, following, unfollowers, to_follow)."
-            );
+            logger.info("✅ Your lists are up to date.");
         }
     } finally {
         // Restore on ANY non-clean outcome (rate-limit, error/throw, safety cap)
         // so a bad run never replaces good data with partial data.
         if (!finishedWell) {
             if (restoreDir && fs.existsSync(restoreDir)) {
-                const n = restoreSnapshot(restoreDir);
+                restoreSnapshot(restoreDir);
                 logger.warn(
-                    `♻️  Scan did not finish cleanly — restored ${n} file(s) from ` +
-                        `the last completed snapshot (data/${BACKUP_DIR}/${path.basename(
-                            restoreDir
-                        )}/). Your data is unchanged; run option 4 again when you can.`
+                    "↩️  The update didn't finish, so your lists are unchanged. Try again when you can."
                 );
             } else {
                 logger.warn(
-                    "⚠️ Scan did not finish cleanly and there was no completed snapshot to restore. The partial data is left in place."
+                    "⚠️  The update didn't finish and your lists may be incomplete. Run it again to rebuild them."
                 );
             }
         }
@@ -789,7 +783,8 @@ export async function getToFollow(prune = true): Promise<number> {
         {
             csvFile: "to_follow.csv",
             decisionFile: SKIP_FILE,
-            label: "skipped",
+            listName: "to-follow-back",
+            choiceName: "skip",
             compute: (following, followers) =>
                 [...followers].filter((u) => !following.has(u)),
         },
@@ -988,7 +983,7 @@ export async function unfollow(page: Page) {
     const csvPath = path.resolve("data", "unfollowers.csv");
     if (!fs.existsSync(csvPath)) {
         logger.error(
-            "❌ data/unfollowers.csv does not exist. Generate it with getUnfollowers()."
+            '❌ You don\'t have a "to unfollow" list yet. Build it from "Update my lists" first.'
         );
         return;
     }
@@ -998,7 +993,7 @@ export async function unfollow(page: Page) {
         .split(/\r?\n/)
         .filter(Boolean);
     if (lines.length <= 1) {
-        logger.error("❌ The CSV has no data rows (header only or empty).");
+        logger.error('❌ Your "to unfollow" list is empty — nothing to do.');
         return;
     }
 
@@ -1206,7 +1201,7 @@ export async function followBack(page: Page) {
     const csvPath = path.resolve("data", "to_follow.csv");
     if (!fs.existsSync(csvPath)) {
         logger.error(
-            "❌ data/to_follow.csv does not exist. Generate it with getToFollow()."
+            '❌ You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.'
         );
         return;
     }
@@ -1216,7 +1211,7 @@ export async function followBack(page: Page) {
         .split(/\r?\n/)
         .filter(Boolean);
     if (lines.length <= 1) {
-        logger.error("❌ The CSV has no data rows (header only or empty).");
+        logger.error('❌ Your "to follow back" list is empty — nothing to do.');
         return;
     }
 
@@ -1589,7 +1584,7 @@ export async function reviewUnfollowers(
             decisionFile: KEEP_FILE,
             progressFile: PROGRESS_UNFOLLOW_FILE,
             missingMsg:
-                "❌ data/unfollowers.csv does not exist. Generate it with the 'Get unfollowers' option first.",
+                '❌ You don\'t have a "to unfollow" list yet. Build it from "Update my lists" first.',
             emptyMsg: "✅ No accounts to review for this choice.",
             heading: "Unfollow / Keep",
             primaryLabel: "✖ Unfollow",
@@ -1616,7 +1611,7 @@ export async function reviewToFollow(
             decisionFile: SKIP_FILE,
             progressFile: PROGRESS_FOLLOW_FILE,
             missingMsg:
-                "❌ data/to_follow.csv does not exist. Generate it with the 'Get to follow' option first.",
+                '❌ You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.',
             emptyMsg: "✅ No accounts to review for this choice.",
             heading: "Follow / Skip",
             primaryLabel: "✓ Follow",
