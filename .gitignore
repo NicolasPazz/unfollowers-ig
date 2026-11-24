@@ -6,3 +6,4 @@ node_modules
 cookies.json
 browser-cookies.json
 .chrome-profile
+data/backups/

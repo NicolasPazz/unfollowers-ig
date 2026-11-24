@@ -160,20 +160,25 @@ act on, only the ones you chose to keep/skip, or all of them.
 > progressing, not stuck) and warns at the end if the collected totals still
 > don't match the profile counts.
 >
-> **Crash-safe (backup + commit-or-rollback).** Because option 4 clears your
-> lists, it first copies the current good files (`followers.txt`,
-> `following.txt`, `unfollowers.csv`, `to_follow.csv`, `keep_following.txt`,
-> `skip_follow.txt`) into `data/backups/<timestamp>/`. The freshly-scraped files
-> are kept **only if the scan finished well** (both lists completed or
-> stabilised). If the program is cut off, rate-limited, or errors out, the
-> previous good snapshot is **restored** — a bad run never replaces good data
-> with partial data. Only on a clean finish does it prune stale keep/skip
-> decisions and rebuild **both** candidate lists (unfollowers **and**
-> to-follow). Pruned decisions are also appended to
-> `data/backups/removed_decisions.log` so a wrong prune is always recoverable.
-> The newest 10 backups are kept; older ones are deleted automatically. (A hard
-> kill — e.g. closing the terminal — can't run the restore; in that rare case
-> copy the files back from the latest `data/backups/<timestamp>/` by hand.)
+> **Crash-safe (backup + commit-or-rollback + auto-recovery).** Because option 4
+> clears your lists, every backup under `data/backups/<timestamp>/` carries a
+> `status.json` marking whether that snapshot was **completed correctly**, and a
+> scan writes a lock file while it runs. The protected files are `followers.txt`,
+> `following.txt`, `unfollowers.csv`, `to_follow.csv`, `keep_following.txt` and
+> `skip_follow.txt`. The freshly-scraped files are kept **only if the scan
+> finished well** (both lists completed or stabilised) — then they're saved as a
+> new *completed* snapshot. If the scan is cut off, rate-limited, or errors out,
+> the last completed snapshot is **restored** — a bad run never replaces good
+> data with partial data. Only on a clean finish does it prune stale keep/skip
+> decisions and rebuild **both** candidate lists (unfollowers **and** to-follow);
+> pruned decisions are appended to `data/backups/removed_decisions.log` so a wrong
+> prune is always recoverable.
+>
+> **Hard kills are handled too.** If you close the terminal / kill the process
+> mid-scan, the restore can't run — but the lock file survives, so **on the next
+> startup the program automatically restores the last completed snapshot** over
+> the partial files. It then keeps only the newest completed snapshot and deletes
+> the rest, so backups never pile up. No manual copying needed.
 
 ### Option 3 — unfollowers CSV
 
