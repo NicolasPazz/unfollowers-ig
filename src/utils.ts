@@ -81,27 +81,6 @@ function scopedProgressFile(base: string, scope: ReviewScope): string {
     return base.replace(/\.txt$/, `_${scope}.txt`);
 }
 
-// Drops from the keep/whitelist file (keep_following.txt) any account you no
-// longer follow, judged by the current following.txt snapshot. Stale entries
-// are pointless (you can't keep following someone you don't follow) and would
-// wrongly re-whitelist the account if it ever reappeared as a candidate. Guarded
-// so an empty/missing following.txt never wipes the whole whitelist. Returns the
-// usernames removed.
-function pruneKeepFileAgainstFollowing(): string[] {
-    const following = readUserSet("following.txt");
-    if (following.size === 0) return []; // no reliable snapshot; don't touch it
-    const keep = readUserSet(KEEP_FILE);
-    const removed: string[] = [];
-    for (const user of keep) {
-        if (!following.has(user)) {
-            keep.delete(user);
-            removed.push(user);
-        }
-    }
-    if (removed.length) writeUserSet(KEEP_FILE, keep);
-    return removed;
-}
-
 // ---------------------------------------------------------------------------
 //  Backups: protect the good snapshot when a destructive scan is interrupted
 //
@@ -379,6 +358,18 @@ interface CandidateSpec {
     listName: string; // user-facing list name, e.g. "to-unfollow"
     choiceName: string; // what keeping a row means to the user, e.g. "keep"
     compute: (following: Set<string>, followers: Set<string>) => string[];
+    // Positive, reliable evidence that a kept/skipped decision is genuinely
+    // resolved and safe to drop: the account crossed to the other side (they
+    // now follow you back / you now follow them). We deliberately do NOT drop a
+    // decision just because the account is ABSENT from a scraped list: the
+    // scrape is lossy (Instagram recycles rows and drops a few real accounts),
+    // so absence is not proof the relationship changed — treating it as proof
+    // wrongly deleted keeps for people the user still follows.
+    isResolved: (
+        user: string,
+        following: Set<string>,
+        followers: Set<string>
+    ) => boolean;
 }
 
 // `prune` controls whether stale decisions (keeps/skips that are no longer
@@ -421,20 +412,15 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
         }
     }
 
-    // Keep the decision file fresh: drop any kept/skipped account that is no
-    // longer a candidate (they now follow you back, or you no longer follow
-    // them), so the list reflects the current relationship instead of carrying
-    // stale decisions forever. Guarded so an empty/partial snapshot (which would
-    // make candidateSet bogus) never wipes your decisions.
+    // Keep the decision file fresh, but SAFELY: drop a kept/skipped account
+    // only when there's positive evidence the relationship changed (it crossed
+    // to the other side), never just because it's missing from this scrape —
+    // the scrape is lossy and absence would wrongly delete decisions for people
+    // the user still follows. Guarded against an empty snapshot.
     const prunedDecisions: string[] = [];
-    if (
-        prune &&
-        following.size > 0 &&
-        followers.size > 0 &&
-        candidateSet.size > 0
-    ) {
+    if (prune && following.size > 0 && followers.size > 0) {
         for (const u of [...decided]) {
-            if (!candidateSet.has(u)) {
+            if (spec.isResolved(u, following, followers)) {
                 decided.delete(u);
                 prunedDecisions.push(u);
             }
@@ -464,7 +450,7 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
     );
     if (prunedDecisions.length) {
         logger.info(
-            `${prunedDecisions.length} account(s) no longer apply, so I removed ` +
+            `${prunedDecisions.length} account(s) changed relationship, so I removed ` +
                 `them from your "${spec.choiceName}" choices: ${prunedDecisions.join(", ")}.`
         );
     }
@@ -482,6 +468,8 @@ export async function getUnfollowers(prune = true): Promise<number> {
             choiceName: "keep",
             compute: (following, followers) =>
                 [...following].filter((u) => !followers.has(u)),
+            // A kept account is resolved only when they now follow you back.
+            isResolved: (u, _following, followers) => followers.has(u),
         },
         prune
     );
@@ -787,6 +775,8 @@ export async function getToFollow(prune = true): Promise<number> {
             choiceName: "skip",
             compute: (following, followers) =>
                 [...followers].filter((u) => !following.has(u)),
+            // A skipped account is resolved only when you now follow them.
+            isResolved: (u, following, _followers) => following.has(u),
         },
         prune
     );
@@ -969,16 +959,6 @@ async function unfollowUser(
 export async function unfollow(page: Page) {
     const stopUserName = process.env.STOP_USERNAME;
     const ig = new InstagramPage(page);
-
-    // Clean the whitelist first: anyone you kept (marcado=false) but no longer
-    // follow is removed from keep_following.txt.
-    const prunedKeep = pruneKeepFileAgainstFollowing();
-    if (prunedKeep.length) {
-        logger.info(
-            `Removed ${prunedKeep.length} account(s) from the keep-list ` +
-                `(${KEEP_FILE}) that you no longer follow: ${prunedKeep.join(", ")}.`
-        );
-    }
 
     const csvPath = path.resolve("data", "unfollowers.csv");
     if (!fs.existsSync(csvPath)) {
