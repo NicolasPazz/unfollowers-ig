@@ -16,6 +16,7 @@ import {
     getToFollow,
     reviewToFollow,
     followBack,
+    recoverBackups,
     type ReviewScope,
 } from "./utils.ts";
 
@@ -90,6 +91,10 @@ async function askReviewScope(
 }
 
 (async () => {
+    // Repair first: if a previous scan (option 4) was killed before it could
+    // clean up, restore the last completed snapshot over any partial files.
+    recoverBackups();
+
     printMainMenu();
     const option = await ask("Choose an option (1-9): ");
 

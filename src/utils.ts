@@ -108,15 +108,20 @@ function pruneKeepFileAgainstFollowing(): string[] {
 //  Option 4 (scrapeUntilStable) CLEARS followers.txt / following.txt to take a
 //  fresh snapshot and rebuilds the candidate CSVs. If the program is cut off or
 //  rate-limited mid-scan, those files are left PARTIAL and the previous good
-//  data is gone. So before a destructive scan we copy the current good files
-//  into data/backups/<timestamp>/, and the live files are only kept as the new
-//  snapshot when the scan finished well — otherwise they are restored. The
-//  partial scrape is discarded (it's incomplete anyway); the backup survives.
+//  data is gone. To protect against that:
+//
+//   - Every backup dir carries a status.json saying whether the snapshot it
+//     holds was COMPLETED correctly (a clean, finished scan) or not.
+//   - A scan writes a lock file while it runs. If it finishes (well or not) the
+//     lock is cleared; if the program is KILLED hard mid-scan the lock survives.
+//   - On startup, recoverBackups() sees a surviving lock and restores the last
+//     COMPLETED snapshot over the partial files automatically — no manual copy.
+//     It then keeps only the newest completed snapshot and deletes the rest.
 // ---------------------------------------------------------------------------
 
-// Where backups live, and how many timestamped snapshots to keep around.
 const BACKUP_DIR = "backups";
-const MAX_BACKUPS = 10;
+const STATUS_FILE = "status.json"; // completion marker inside each backup dir
+const LOCK_FILE = ".scan_in_progress.json"; // under data/backups while a scan runs
 
 // Files that together make up a "good snapshot" worth protecting as a unit.
 const SNAPSHOT_FILES = [
@@ -132,6 +137,8 @@ const SNAPSHOT_FILES = [
 // a wrong prune can always be recovered by hand.
 const REMOVED_DECISIONS_LOG = "removed_decisions.log";
 
+const backupRoot = () => path.resolve("data", BACKUP_DIR);
+
 // A filesystem-safe timestamp like 2026-11-24_15-42-07.
 function backupStamp(): string {
     return new Date()
@@ -141,12 +148,40 @@ function backupStamp(): string {
         .replace("T", "_");
 }
 
-// Copies the current snapshot files into data/backups/<stamp>/ and returns that
-// directory (or null if there was nothing to back up). Missing files are
-// skipped so a first-ever run with no data simply backs nothing up.
-function backupSnapshot(): string | null {
+// Whether a backup dir holds a snapshot that was completed correctly.
+function isBackupCompleted(dir: string): boolean {
+    try {
+        const raw = fs.readFileSync(path.resolve(dir, STATUS_FILE), "utf-8");
+        return JSON.parse(raw).completed === true;
+    } catch {
+        return false;
+    }
+}
+
+// All backup dirs, oldest first (names are timestamps, so lexical = chronological).
+function listBackupDirs(): string[] {
+    const root = backupRoot();
+    if (!fs.existsSync(root)) return [];
+    return fs
+        .readdirSync(root, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .map((d) => d.name)
+        .sort()
+        .map((name) => path.resolve(root, name));
+}
+
+// The newest backup marked completed, or null if there isn't one.
+function latestCompletedBackup(): string | null {
+    const completed = listBackupDirs().filter(isBackupCompleted);
+    return completed.length ? (completed[completed.length - 1] as string) : null;
+}
+
+// Copies the current snapshot files into data/backups/<stamp>/, writes a
+// status.json saying whether this snapshot is a completed one, and returns that
+// directory (or null if there was nothing to copy). Missing files are skipped.
+function backupSnapshot(completed: boolean): string | null {
     const stamp = backupStamp();
-    const dir = path.resolve("data", BACKUP_DIR, stamp);
+    const dir = path.resolve(backupRoot(), stamp);
     let copied = 0;
     for (const f of SNAPSHOT_FILES) {
         const src = path.resolve("data", f);
@@ -156,16 +191,20 @@ function backupSnapshot(): string | null {
         copied++;
     }
     if (!copied) return null;
-    logger.info(
-        `🗄️  Backed up ${copied} file(s) to data/${BACKUP_DIR}/${stamp}/ before the scan.`
+    fs.writeFileSync(
+        path.resolve(dir, STATUS_FILE),
+        JSON.stringify({ completed, at: new Date().toISOString() }, null, 2),
+        "utf-8"
     );
-    pruneOldBackups();
+    logger.info(
+        `🗄️  Backed up ${copied} file(s) to data/${BACKUP_DIR}/${stamp}/ ` +
+            `(${completed ? "completed snapshot" : "pre-scan safety copy"}).`
+    );
     return dir;
 }
 
-// Restores every file saved in a backup dir back over data/, used when a scan
-// did not finish cleanly so the last good snapshot is never lost.
-function restoreSnapshot(dir: string): void {
+// Restores every file saved in a backup dir back over data/. Returns the count.
+function restoreSnapshot(dir: string): number {
     let restored = 0;
     for (const f of SNAPSHOT_FILES) {
         const src = path.resolve(dir, f);
@@ -173,33 +212,80 @@ function restoreSnapshot(dir: string): void {
         fs.copyFileSync(src, path.resolve("data", f));
         restored++;
     }
-    logger.warn(
-        `♻️  Scan did not finish cleanly — restored ${restored} file(s) from the ` +
-            `previous good snapshot (data/${BACKUP_DIR}/${path.basename(dir)}/). ` +
-            `Your data is unchanged; run option 4 again when you can.`
+    return restored;
+}
+
+// Lock file written while a scan runs, naming the snapshot to restore to if the
+// scan never finishes (a hard kill leaves the lock in place for next startup).
+function writeScanLock(restoreDir: string | null): void {
+    fs.mkdirSync(backupRoot(), { recursive: true });
+    fs.writeFileSync(
+        path.resolve(backupRoot(), LOCK_FILE),
+        JSON.stringify(
+            { restoreDir, startedAt: new Date().toISOString() },
+            null,
+            2
+        ),
+        "utf-8"
     );
 }
 
-// Keeps only the newest MAX_BACKUPS snapshot directories so backups never grow
-// without bound. Names are timestamps, so a lexical sort is chronological.
-function pruneOldBackups(): void {
-    const root = path.resolve("data", BACKUP_DIR);
-    if (!fs.existsSync(root)) return;
-    const dirs = fs
-        .readdirSync(root, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => d.name)
-        .sort();
-    for (const name of dirs.slice(0, Math.max(0, dirs.length - MAX_BACKUPS))) {
-        fs.rmSync(path.resolve(root, name), { recursive: true, force: true });
+function readScanLock(): { restoreDir: string | null } | null {
+    try {
+        return JSON.parse(
+            fs.readFileSync(path.resolve(backupRoot(), LOCK_FILE), "utf-8")
+        );
+    } catch {
+        return null;
     }
+}
+
+function clearScanLock(): void {
+    fs.rmSync(path.resolve(backupRoot(), LOCK_FILE), { force: true });
+}
+
+// Delete every backup dir except the newest completed one, so backups never
+// grow without bound and incomplete snapshots don't linger.
+function keepOnlyLatestCompletedBackup(): void {
+    const latest = latestCompletedBackup();
+    for (const dir of listBackupDirs()) {
+        if (dir !== latest)
+            fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+// Called once at program startup. If a previous scan was killed before it could
+// clean up (its lock survives), restore the last completed snapshot over the
+// now-partial files automatically. Then keep only the newest completed backup.
+export function recoverBackups(): void {
+    const lock = readScanLock();
+    if (lock) {
+        const restoreDir = lock.restoreDir ?? latestCompletedBackup();
+        if (restoreDir && fs.existsSync(restoreDir)) {
+            const n = restoreSnapshot(restoreDir);
+            logger.warn(
+                `♻️  A previous scan was interrupted (likely a hard kill). ` +
+                    `Restored ${n} file(s) from the last completed snapshot ` +
+                    `(data/${BACKUP_DIR}/${path.basename(restoreDir)}/). ` +
+                    `Your data is back to the last good state.`
+            );
+        } else {
+            logger.warn(
+                `⚠️ A previous scan was interrupted but there is no completed ` +
+                    `snapshot to restore from. The current files may be partial; ` +
+                    `run option 4 again to rebuild them.`
+            );
+        }
+        clearScanLock();
+    }
+    keepOnlyLatestCompletedBackup();
 }
 
 // Append the usernames a regeneration pruned from a decision file to the
 // recovery log, with a timestamp and which list they came from.
 function logRemovedDecisions(decisionFile: string, removed: string[]): void {
     if (!removed.length) return;
-    const p = path.resolve("data", BACKUP_DIR, REMOVED_DECISIONS_LOG);
+    const p = path.resolve(backupRoot(), REMOVED_DECISIONS_LOG);
     fs.mkdirSync(path.dirname(p), { recursive: true });
     const stamp = new Date().toISOString();
     fs.appendFileSync(
@@ -644,32 +730,54 @@ export async function scrapeUntilStable(
     username: string,
     options: ScrapeLoopOptions = {}
 ) {
-    const backupDir = backupSnapshot();
+    // What we roll back to if this scan fails: the last COMPLETED snapshot. On
+    // the very first run there's none yet, so take a completed baseline copy of
+    // whatever good data you already have.
+    let restoreDir = latestCompletedBackup();
+    if (!restoreDir) restoreDir = backupSnapshot(true);
+
+    // Mark a scan as in progress. If the program is killed hard before the
+    // finally block runs, this lock survives and recoverBackups() restores the
+    // last completed snapshot on the next startup.
+    writeScanLock(restoreDir);
+
     let finishedWell = false;
     try {
         finishedWell = await runFullScan(page, username, options);
         if (finishedWell) {
             // Snapshot is complete: now it's safe to prune stale decisions and
-            // rebuild both candidate lists from the final followers/following.
+            // rebuild both candidate lists from the final followers/following,
+            // then save this as a new COMPLETED backup.
             logger.info(
                 "🧮 Scan finished well — rebuilding unfollowers + to_follow from the complete snapshot and pruning stale decisions..."
             );
             await getUnfollowers(true);
             await getToFollow(true);
+            backupSnapshot(true);
             logger.info(
-                "✅ New snapshot committed (followers, following, unfollowers, to_follow)."
+                "✅ New snapshot committed and backed up (followers, following, unfollowers, to_follow)."
             );
         }
     } finally {
+        // Restore on ANY non-clean outcome (rate-limit, error/throw, safety cap)
+        // so a bad run never replaces good data with partial data.
         if (!finishedWell) {
-            if (backupDir) {
-                restoreSnapshot(backupDir);
+            if (restoreDir && fs.existsSync(restoreDir)) {
+                const n = restoreSnapshot(restoreDir);
+                logger.warn(
+                    `♻️  Scan did not finish cleanly — restored ${n} file(s) from ` +
+                        `the last completed snapshot (data/${BACKUP_DIR}/${path.basename(
+                            restoreDir
+                        )}/). Your data is unchanged; run option 4 again when you can.`
+                );
             } else {
                 logger.warn(
-                    "⚠️ Scan did not finish cleanly and there was no previous snapshot to restore. The partial data is left in place."
+                    "⚠️ Scan did not finish cleanly and there was no completed snapshot to restore. The partial data is left in place."
                 );
             }
         }
+        clearScanLock();
+        keepOnlyLatestCompletedBackup();
     }
 }
 
