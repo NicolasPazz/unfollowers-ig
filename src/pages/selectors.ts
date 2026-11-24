@@ -33,7 +33,7 @@ export const SELECTORS = {
 
     // Profile links inside the modal (each row has two with the same href: the
     // avatar and the username). We read the username from the href, which is a
-    // real /username/ URL — far more stable than Instagram's obfuscated classes.
+    // real /username/ URL - far more stable than Instagram's obfuscated classes.
     // Deduping and filtering happen in extractListUsernames().
     listUsernameLinks: 'div[role="dialog"] a[role="link"][href^="/"]',
 
@@ -69,7 +69,7 @@ export const TEXT = {
     notFollowing: /^(seguir|follow)/i,
     unavailable: /no está disponible|isn't available|not available/i,
 
-    // Instagram's "Action Blocked" / "Try again later" dialog — the signal that
+    // Instagram's "Action Blocked" / "Try again later" dialog - the signal that
     // we must stop acting right now. Matches the distinctive phrases in both
     // Spanish and English (avoids generic words like "límite" to prevent false
     // positives from unrelated UI text).

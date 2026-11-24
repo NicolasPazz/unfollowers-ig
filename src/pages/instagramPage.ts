@@ -74,7 +74,7 @@ export class InstagramPage {
         await this.page.waitForTimeout(TIMING.sessionSettleMs);
 
         if (await this.isLoggedIn()) {
-            logger.info("✅ Valid session (cookies accepted).");
+            logger.info("Valid session (cookies accepted).");
             return;
         }
 
@@ -89,7 +89,7 @@ export class InstagramPage {
 
     // Ensures the session, then opens the profile and waits for it to load.
     // Retries on a transient failure (notably Chrome's own network-error page,
-    // "chrome-error://…", from a momentary connectivity blip) so one hiccup no
+    // "chrome-error://...", from a momentary connectivity blip) so one hiccup no
     // longer times out for two minutes and crashes the whole run.
     async openProfile(username: string): Promise<void> {
         await this.ensureSession();
@@ -107,7 +107,7 @@ export class InstagramPage {
             if (/^chrome-error:/i.test(this.page.url())) {
                 if (attempt < attempts) {
                     logger.warn(
-                        `⚠️  ${username}: Chrome network-error page (attempt ${attempt}/${attempts}); retrying...`
+                        `${username}: Chrome network-error page (attempt ${attempt}/${attempts}); retrying...`
                     );
                     await this.page.waitForTimeout(TIMING.loadRetryBackoffMs);
                     continue;
@@ -141,7 +141,7 @@ export class InstagramPage {
             } catch (err) {
                 if (attempt < attempts) {
                     logger.warn(
-                        `⚠️  ${username}: load attempt ${attempt}/${attempts} failed (${
+                        `${username}: load attempt ${attempt}/${attempts} failed (${
                             (err as Error).message.split("\n")[0]
                         }); retrying...`
                     );
@@ -156,7 +156,7 @@ export class InstagramPage {
             if (/^chrome-error:/i.test(this.page.url())) {
                 if (attempt < attempts) {
                     logger.warn(
-                        `⚠️  ${username}: Chrome network-error page (attempt ${attempt}/${attempts}); retrying...`
+                        `${username}: Chrome network-error page (attempt ${attempt}/${attempts}); retrying...`
                     );
                     await this.page.waitForTimeout(TIMING.loadRetryBackoffMs);
                     continue;
@@ -166,7 +166,7 @@ export class InstagramPage {
                 );
             }
 
-            logger.info("✅ Profile loaded");
+            logger.info("Profile loaded");
             await this.page.waitForTimeout(TIMING.profileSettleMs);
             return;
         }
@@ -218,13 +218,13 @@ export class InstagramPage {
     }
 
     // Opens a followers/following modal and guards against the "Suggestions for
-    // you" rate-limit fallback — but ONLY by the modal's TEXT, never by a 429.
+    // you" rate-limit fallback - but ONLY by the modal's TEXT, never by a 429.
     //
     // Why not 429: the real list loads via GET /api/v1/friendships/{id}/
     // followers|following/, but each visible row also triggers a POST
     // /api/v1/friendships/show_many/ that batch-fetches the follow-button state.
     // That `show_many` POST returns 429 very easily and INDEPENDENTLY of the
-    // list, so a 429 there does NOT mean the list is suggestions — Instagram
+    // list, so a 429 there does NOT mean the list is suggestions - Instagram
     // keeps showing the real followers. We don't use those follow states anyway
     // (usernames come from each row's href), so we ignore friendships 429s
     // entirely and decide purely from the fallback UI text + per-row filtering.
@@ -238,11 +238,11 @@ export class InstagramPage {
         await this.page.waitForTimeout(TIMING.listModalSettleMs);
 
         // Real fallback signal: the empty-state text ("Aquí verás a todas las
-        // personas…") that Instagram shows INSTEAD of the real list when it
+        // personas...") that Instagram shows INSTEAD of the real list when it
         // truly degraded to suggestions. If real rows are present, this is false.
         if (await this.isSuggestionsFallback()) {
             throw new RateLimitError(
-                "The list opened as 'Suggestions for you' (no real results) — Instagram's rate-limit fallback. Wait a while and try again."
+                "The list opened as 'Suggestions for you' (no real results) - Instagram's rate-limit fallback. Wait a while and try again."
             );
         }
 
@@ -253,7 +253,7 @@ export class InstagramPage {
         // by extractListUsernames' per-row text filter instead.)
         if (await this.isSuggestionsFallback()) {
             throw new RateLimitError(
-                "The list degraded to 'Suggestions for you' while loading — Instagram rate-limited it mid-scroll. Wait a while and try again."
+                "The list degraded to 'Suggestions for you' while loading - Instagram rate-limited it mid-scroll. Wait a while and try again."
             );
         }
     }
@@ -355,14 +355,14 @@ export class InstagramPage {
             stableRounds++;
             if (stableRounds >= REQUIRED_STABLE) {
                 logger.info(
-                    `✅ Reached end of scroll (${captured} unique accounts captured, ${count} rows in DOM)`
+                    `Reached end of scroll (${captured} unique accounts captured, ${count} rows in DOM)`
                 );
                 await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
                 return;
             }
         }
         logger.warn(
-            "⚠️ Scroll safety limit reached; continuing with what loaded."
+            "Scroll safety limit reached; continuing with what loaded."
         );
     }
 
@@ -459,9 +459,9 @@ export class InstagramPage {
             // Instagram renders MORE THAN ONE `button._aswp` on a profile: the
             // real follow button AND others (notably the bio's external-link
             // button, e.g. "coarmi.com.ar y 1 más", which comes FIRST in the
-            // DOM). So don't just take the first — scan them all and return the
+            // DOM). So don't just take the first - scan them all and return the
             // one whose text is an actual follow-state word (Siguiendo / Seguir
-            // / Solicitado / …). innerText is used on purpose (it excludes the
+            // / Solicitado / ...). innerText is used on purpose (it excludes the
             // hidden <svg><title> and skips display:none placeholder copies).
             return await this.page.evaluate(
                 ({ sel, followingSrc, notFollowingSrc }) => {
@@ -495,14 +495,14 @@ export class InstagramPage {
         return TEXT.following.test(await this.followButtonLabel());
     }
 
-    // Waits until the follow button shows a DEFINITIVE label — a following
-    // state ("Siguiendo"/"Requested") or a not-following state ("Seguir") —
+    // Waits until the follow button shows a DEFINITIVE label - a following
+    // state ("Siguiendo"/"Requested") or a not-following state ("Seguir") -
     // instead of reading it once while it's still a blank placeholder. Right
     // after a profile loads Instagram paints an empty button for a beat, and
     // reading it too early wrongly looked like "not following" (which then
     // dropped the account from the CSV as a false "already-not-following").
     // Returns the settled state, or "unknown" if it never became readable
-    // within timeoutMs — callers must NOT assume anything from "unknown".
+    // within timeoutMs - callers must NOT assume anything from "unknown".
     async waitForFollowState(
         timeoutMs = TIMING.followStateTimeoutMs
     ): Promise<"following" | "not-following" | "unknown"> {
@@ -519,8 +519,8 @@ export class InstagramPage {
     }
 
     // The real follow button to act on: the `button._aswp` whose text is a
-    // follow-state word (`matcher`). Other `button._aswp` on the page — above
-    // all the bio's external-link button — must NOT be clicked, so we filter by
+    // follow-state word (`matcher`). Other `button._aswp` on the page - above
+    // all the bio's external-link button - must NOT be clicked, so we filter by
     // text instead of taking `.first()`.
     private followButton(matcher: RegExp) {
         return this.page
@@ -542,7 +542,7 @@ export class InstagramPage {
         await this.followButton(TEXT.notFollowing).click();
     }
 
-    // Instagram shows NO popup after follow/unfollow — the button simply flips
+    // Instagram shows NO popup after follow/unfollow - the button simply flips
     // its label. These poll that label (the real ground truth) until it reaches
     // the target state, or give up after timeoutMs and return false.
     private async waitForButtonState(

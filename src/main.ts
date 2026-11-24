@@ -34,14 +34,14 @@ function refreshCookies(): void {
     const exportPath = path.join(projectRoot, "browser-cookies.json");
     if (!fs.existsSync(exportPath)) return;
     try {
-        console.log("🔄 Converting browser-cookies.json -> cookies.json ...");
+        console.log("Converting browser-cookies.json -> cookies.json ...");
         execSync("node convert-cookies.mjs", {
             cwd: projectRoot,
             stdio: "inherit",
         });
     } catch {
         console.warn(
-            "⚠️  Cookie conversion failed; using the existing cookies.json if present."
+            "Cookie conversion failed; using the existing cookies.json if present."
         );
     }
 }
@@ -61,8 +61,8 @@ function ask(prompt: string): Promise<string> {
 //  Menu (tree-shaped)
 //
 //  Instead of throwing 9 flat options at you, the menu is grouped into the
-//  three real jobs — update your lists, unfollow people who don't follow back,
-//  follow people back — and you drill down one clear step at a time. Every
+//  three real jobs - update your lists, unfollow people who don't follow back,
+//  follow people back - and you drill down one clear step at a time. Every
 //  sub-menu has a "back" choice, and a wrong key just re-asks instead of
 //  quitting the program.
 // ===========================================================================
@@ -82,7 +82,7 @@ type Action =
     | { kind: "exit" };
 
 function title(text: string): void {
-    const bar = "─".repeat(Math.max(text.length, 40));
+    const bar = "-".repeat(Math.max(text.length, 40));
     console.log(`\n${bar}\n${text}\n${bar}`);
 }
 
@@ -93,14 +93,14 @@ async function choose(prompt: string, valid: string[]): Promise<string> {
     while (true) {
         const answer = (await ask(`\n${prompt} `)).toLowerCase();
         if (set.has(answer)) return answer;
-        console.log(`⚠️  Please type one of: ${valid.join(", ")}`);
+        console.log(`Please type one of: ${valid.join(", ")}`);
     }
 }
 
 // Top level: the three jobs. Returns a concrete Action to run, or exit.
 async function mainMenu(): Promise<Action> {
     while (true) {
-        title("📋 Instagram tool — what do you want to do?");
+        title("Instagram tool - what do you want to do?");
         console.log(`
   1) Update my lists
      Scan Instagram and rebuild who doesn't follow you back and who you
@@ -128,14 +128,14 @@ async function mainMenu(): Promise<Action> {
 // Job 1: updating the lists.
 async function updateMenu(): Promise<Action | null> {
     while (true) {
-        title("🔄 Update my lists");
+        title("Update my lists");
         console.log(`
   1) Full refresh  (recommended)
      Updates everything: who follows you, who you follow, and both lists
      (to-unfollow and to-follow-back). If it gets interrupted, your lists
      are left exactly as they were.
 
-  2) Advanced — run one step at a time
+  2) Advanced - run one step at a time
      The individual pieces, if you know you only need one.
 
   b) Back`);
@@ -147,10 +147,10 @@ async function updateMenu(): Promise<Action | null> {
     }
 }
 
-// Job 1 → advanced: the granular scrape/rebuild steps.
+// Job 1 -> advanced: the granular scrape/rebuild steps.
 async function updateAdvancedMenu(): Promise<Action | null> {
     while (true) {
-        title("🔧 Update my lists — advanced");
+        title("Update my lists - advanced");
         console.log(`
   1) Update who follows me
   2) Update who I follow
@@ -170,11 +170,11 @@ async function updateAdvancedMenu(): Promise<Action | null> {
 // Job 2: unfollow people who don't follow you back.
 async function unfollowMenu(): Promise<Action | null> {
     while (true) {
-        title("🚫 Unfollow people who don't follow me back");
+        title("Unfollow people who don't follow me back");
         console.log(`
   1) Review them one by one
      Open each profile and decide: unfollow it, or keep following it.
-     Nothing is unfollowed here — you're just choosing.
+     Nothing is unfollowed here - you're just choosing.
 
   2) Run the unfollow now
      Actually unfollows everyone currently marked "unfollow" (paced to
@@ -192,11 +192,11 @@ async function unfollowMenu(): Promise<Action | null> {
 // Job 3: follow back people who follow you.
 async function followMenu(): Promise<Action | null> {
     while (true) {
-        title("➕ Follow back people who follow me");
+        title("Follow back people who follow me");
         console.log(`
   1) Review them one by one
      Open each profile and decide: follow it back, or skip it.
-     Nothing is followed here — you're just choosing.
+     Nothing is followed here - you're just choosing.
 
   2) Run the follow now
      Actually follows everyone currently marked "follow" (paced to stay
@@ -217,9 +217,9 @@ async function scopeMenu(kind: "unfollow" | "follow"): Promise<ReviewScope | nul
     const act = kind === "unfollow" ? "unfollow" : "follow";
     const other = kind === "unfollow" ? "keep" : "skip";
     while (true) {
-        title("👀 Which accounts should I show you?");
+        title("Which accounts should I show you?");
         console.log(`
-  1) Only the ones currently set to ${act}   (the pending ones — the usual pick)
+  1) Only the ones currently set to ${act}   (the pending ones - the usual pick)
   2) Only the ones I chose to ${other}            (to change my mind about them)
   3) All of them
 
@@ -278,7 +278,7 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
     rl.close();
 
     if (action.kind === "exit") {
-        console.log("👋 Nothing to do. Bye!");
+        console.log("Nothing to do. Bye!");
         return;
     }
 
@@ -311,7 +311,7 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
     } catch (err) {
         if (err instanceof RateLimitError) {
             console.log(
-                `\n🛑 Instagram is rate-limiting you (429). ${err.message}\n` +
+                `\nInstagram is rate-limiting you (429). ${err.message}\n` +
                     `   Nothing was saved from the blocked list. Wait a while and try again.`
             );
         } else {

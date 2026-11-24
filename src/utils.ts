@@ -115,7 +115,7 @@ function pruneKeepFileAgainstFollowing(): string[] {
 //   - A scan writes a lock file while it runs. If it finishes (well or not) the
 //     lock is cleared; if the program is KILLED hard mid-scan the lock survives.
 //   - On startup, recoverBackups() sees a surviving lock and restores the last
-//     COMPLETED snapshot over the partial files automatically — no manual copy.
+//     COMPLETED snapshot over the partial files automatically - no manual copy.
 //     It then keeps only the newest completed snapshot and deletes the rest.
 // ---------------------------------------------------------------------------
 
@@ -262,12 +262,12 @@ export function recoverBackups(): void {
         if (restoreDir && fs.existsSync(restoreDir)) {
             restoreSnapshot(restoreDir);
             logger.warn(
-                "↩️  Your last update didn't finish, so your lists have been put " +
+                "Your last update didn't finish, so your lists have been put " +
                     "back to how they were before it. Run the update again whenever you want."
             );
         } else {
             logger.warn(
-                "⚠️  Your last update didn't finish and your lists may be incomplete. " +
+                "Your last update didn't finish and your lists may be incomplete. " +
                     "Run the update again to rebuild them."
             );
         }
@@ -341,7 +341,7 @@ function mergeUsernames(fileName: string, scraped: string[]): number {
         ? "following"
         : fileName;
     logger.info(
-        `✅ ${who}: ${added} new (${existing.length} so far).`
+        `${who}: ${added} new (${existing.length} so far).`
     );
     return added;
 }
@@ -391,7 +391,7 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
     const followersPath = path.resolve("data", "followers.txt");
     if (!fs.existsSync(followingPath) || !fs.existsSync(followersPath)) {
         logger.error(
-            '❌ I don\'t know who follows you / who you follow yet. Run "Update my lists" first.'
+            'I don\'t know who follows you / who you follow yet. Run "Update my lists" first.'
         );
         return 0;
     }
@@ -459,19 +459,19 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
     const added = candidates.filter((u) => !prev.has(u)).length;
     const removed = [...prev].filter((u) => !candidateSet.has(u)).length;
     logger.info(
-        `✅ Your "${spec.listName}" list: ${candidates.length} account(s) ` +
+        `Your "${spec.listName}" list: ${candidates.length} account(s) ` +
             `(${added} new, ${removed} no longer apply).`
     );
     if (prunedDecisions.length) {
         logger.info(
-            `ℹ️  ${prunedDecisions.length} account(s) no longer apply, so I removed ` +
+            `${prunedDecisions.length} account(s) no longer apply, so I removed ` +
                 `them from your "${spec.choiceName}" choices: ${prunedDecisions.join(", ")}.`
         );
     }
     return added;
 }
 
-// Accounts you follow who don't follow you back (following − followers).
+// Accounts you follow who don't follow you back (following - followers).
 // Returns how many NEW unfollowers appeared vs the previous CSV.
 export async function getUnfollowers(prune = true): Promise<number> {
     return regenerateCandidates(
@@ -500,7 +500,7 @@ export interface ScrapeLoopOptions {
 }
 
 // A list is "complete" ONLY once its collected count reaches the number shown on
-// the profile. It is NOT marked complete just because a round added nothing —
+// the profile. It is NOT marked complete just because a round added nothing -
 // a round can legitimately add 0 while still below the real count (Instagram
 // loaded a partial/overlapping page), and stopping then would under-collect.
 // Stopping at the target is also what prevents over-collecting (re-opening the
@@ -514,13 +514,13 @@ function categoryComplete(size: number, target: number | null): boolean {
 // Scrapes followers + following + unfollowers, repeating because Instagram loads
 // these long lists in chunks and recycles rows, so one pass misses some. Starts
 // FRESH (clears the files) for a current snapshot, reads the profile's declared
-// counts up front, and stops re-scraping each list once it reaches that count —
+// counts up front, and stops re-scraping each list once it reaches that count -
 // which also stops it from accumulating "suggested" junk. The loop ends when
 // both lists are complete, or after `requiredStableRounds` empty rounds, or at
 // the `maxRounds` safety cap. Verbose logging makes the repetition clearly
 // intentional, not a freeze.
 //
-// Returns TRUE only if the scan finished well — it stopped because both lists
+// Returns TRUE only if the scan finished well - it stopped because both lists
 // reached their targets or stabilised, NOT because Instagram rate-limited us or
 // we hit the safety cap. The caller uses this to decide whether to keep the new
 // snapshot or roll back to the backup. Decisions are NOT pruned here (prune =
@@ -540,24 +540,24 @@ async function runFullScan(
         const p = path.resolve("data", f);
         if (fs.existsSync(p)) fs.writeFileSync(p, "", "utf-8");
     }
-    logger.info("🔄 Starting a fresh check of who follows you and who you follow.");
+    logger.info("Starting a fresh check of who follows you and who you follow.");
 
     // Ground truth: the counts on the profile header. Used as per-list targets.
     const ig = new InstagramPage(page);
     await ig.openProfile(username);
     const target = await ig.declaredCounts();
     logger.info(
-        `🎯 Profile shows ${target.followers ?? "?"} followers and ` +
+        `Profile shows ${target.followers ?? "?"} followers and ` +
             `${target.following ?? "?"} following. Each list stops scraping once ` +
             `it reaches its number (prevents collecting "suggested" junk).`
     );
 
     logger.info(
-        `🔁 Full scan started. The followers → following → unfollowers cycle ` +
+        `Full scan started. The followers -> following -> unfollowers cycle ` +
             `REPEATS on purpose until both lists reach the profile counts (or ` +
             `${requiredStableRounds} empty rounds; safety cap ${maxRounds} rounds). ` +
             `There is a ${Math.round(cooldownMs / 1000)}s pause between rounds to ` +
-            `avoid the 429 rate-limit. This is NOT a freeze — watch the totals below.`
+            `avoid the 429 rate-limit. This is NOT a freeze - watch the totals below.`
     );
 
     let zeroRounds = 0;
@@ -572,23 +572,23 @@ async function runFullScan(
         round < maxRounds
     ) {
         round++;
-        logger.info(`\n🔁 ===== Round ${round}/${maxRounds} =====`);
+        logger.info(`\n===== Round ${round}/${maxRounds} =====`);
 
         let fAdded = 0;
         let gAdded = 0;
         try {
             if (doneFollowers) {
                 logger.info(
-                    `🔁 Round ${round}: followers already complete, skipping.`
+                    `Round ${round}: followers already complete, skipping.`
                 );
             } else {
-                logger.info(`🔁 Round ${round}: scraping followers...`);
+                logger.info(`Round ${round}: scraping followers...`);
                 fAdded = await getFollowers(page, username);
                 const size = readUserSet("followers.txt").size;
                 if (categoryComplete(size, target.followers)) {
                     doneFollowers = true;
                     logger.info(
-                        `✅ Followers complete (${size}${
+                        `Followers complete (${size}${
                             target.followers != null
                                 ? `/${target.followers}`
                                 : ""
@@ -599,16 +599,16 @@ async function runFullScan(
 
             if (doneFollowing) {
                 logger.info(
-                    `🔁 Round ${round}: following already complete, skipping.`
+                    `Round ${round}: following already complete, skipping.`
                 );
             } else {
-                logger.info(`🔁 Round ${round}: scraping following...`);
+                logger.info(`Round ${round}: scraping following...`);
                 gAdded = await getFollowing(page, username);
                 const size = readUserSet("following.txt").size;
                 if (categoryComplete(size, target.following)) {
                     doneFollowing = true;
                     logger.info(
-                        `✅ Following complete (${size}${
+                        `Following complete (${size}${
                             target.following != null
                                 ? `/${target.following}`
                                 : ""
@@ -620,7 +620,7 @@ async function runFullScan(
             if (err instanceof RateLimitError) {
                 rateLimited = true;
                 logger.warn(
-                    `🛑 Round ${round}: ${err.message} Stopping the scan now so ` +
+                    `Round ${round}: ${err.message} Stopping the scan now so ` +
                         `Instagram's "Suggestions" don't contaminate your lists. ` +
                         `Wait a while (minutes to a few hours) and run option 4 again.`
                 );
@@ -629,7 +629,7 @@ async function runFullScan(
             throw err;
         }
 
-        logger.info(`🔁 Round ${round}: computing unfollowers...`);
+        logger.info(`Round ${round}: computing unfollowers...`);
         // prune=false: the snapshot is still partial mid-scan, so dropping
         // stale decisions now could remove keeps wrongly. Prune after a clean
         // finish only (see scrapeUntilStable).
@@ -644,7 +644,7 @@ async function runFullScan(
         zeroRounds = activeNew === 0 ? zeroRounds + 1 : 0;
 
         logger.info(
-            `🔁 Round ${round} result: +${fAdded} followers, +${gAdded} following, ` +
+            `Round ${round} result: +${fAdded} followers, +${gAdded} following, ` +
                 `+${uAdded} unfollowers. Consecutive empty rounds (incomplete lists): ` +
                 `${zeroRounds}/${requiredStableRounds}.`
         );
@@ -657,15 +657,15 @@ async function runFullScan(
         if (willRunAnother) {
             if (cooldownMs > 0) {
                 logger.info(
-                    `🔁 Not done yet. Waiting ${Math.round(
+                    `Not done yet. Waiting ${Math.round(
                         cooldownMs / 1000
                     )}s before the next round to avoid Instagram's 429 rate-limit ` +
-                        `(spacing out requests). Not a freeze — the next round starts after this.`
+                        `(spacing out requests). Not a freeze - the next round starts after this.`
                 );
                 await page.waitForTimeout(cooldownMs);
             } else {
                 logger.info(
-                    `🔁 Not done yet, another round will run. Expected, not a loop bug.`
+                    `Not done yet, another round will run. Expected, not a loop bug.`
                 );
             }
         }
@@ -673,22 +673,22 @@ async function runFullScan(
 
     if (rateLimited) {
         logger.warn(
-            `⚠️ Scan cancelled after ${round} rounds due to Instagram rate-limiting. ` +
+            `Scan cancelled after ${round} rounds due to Instagram rate-limiting. ` +
                 `The data kept is whatever loaded cleanly before the 429.`
         );
     } else if (doneFollowers && doneFollowing) {
         logger.info(
-            `✅ Full scan complete after ${round} rounds: both lists reached their targets.`
+            `Full scan complete after ${round} rounds: both lists reached their targets.`
         );
     } else if (zeroRounds >= requiredStableRounds) {
         logger.info(
-            `✅ Full scan stopped after ${round} rounds: the lists that hadn't ` +
+            `Full scan stopped after ${round} rounds: the lists that hadn't ` +
                 `reached their target added nothing new for ${requiredStableRounds} ` +
                 `rounds in a row.`
         );
     } else {
         logger.warn(
-            `⚠️ Stopped at the ${maxRounds}-round safety cap. Raise maxRounds and ` +
+            `Stopped at the ${maxRounds}-round safety cap. Raise maxRounds and ` +
                 `run again if the counts below don't match.`
         );
     }
@@ -698,14 +698,14 @@ async function runFullScan(
     const savedFollowing = readUserSet("following.txt").size;
     const check = (label: string, saved: number, shown: number | null) => {
         if (shown == null) {
-            logger.warn(`⚠️ Could not read the ${label} count to verify.`);
+            logger.warn(`Could not read the ${label} count to verify.`);
         } else if (saved !== shown) {
             logger.warn(
-                `⚠️ ${label} mismatch: collected ${saved} but the profile shows ${shown} ` +
+                `${label} mismatch: collected ${saved} but the profile shows ${shown} ` +
                     `(off by ${Math.abs(shown - saved)}). Run option 4 again to try to fill the gap.`
             );
         } else {
-            logger.info(`✅ ${label} match: ${saved} = profile's ${shown}.`);
+            logger.info(`${label} match: ${saved} = profile's ${shown}.`);
         }
     };
     check("Followers", savedFollowers, target.followers);
@@ -723,8 +723,8 @@ async function runFullScan(
 // scan: it backs up the current good files first, runs the scan, and only KEEPS
 // the freshly-scraped files when the scan finished well. If the program is cut
 // off, rate-limited or errors out, the previous good snapshot is restored, so a
-// bad run never replaces good data with partial data. Only on a clean finish —
-// when followers/following are complete — does it prune stale keep/skip
+// bad run never replaces good data with partial data. Only on a clean finish -
+// when followers/following are complete - does it prune stale keep/skip
 // decisions and rebuild BOTH candidate lists (unfollowers + to_follow).
 export async function scrapeUntilStable(
     page: Page,
@@ -749,11 +749,11 @@ export async function scrapeUntilStable(
             // Snapshot is complete: now it's safe to prune stale decisions and
             // rebuild both candidate lists from the final followers/following,
             // then save this as a new COMPLETED backup.
-            logger.info("✅ Update finished — refreshing your lists...");
+            logger.info("Update finished - refreshing your lists...");
             await getUnfollowers(true);
             await getToFollow(true);
             backupSnapshot(true);
-            logger.info("✅ Your lists are up to date.");
+            logger.info("Your lists are up to date.");
         }
     } finally {
         // Restore on ANY non-clean outcome (rate-limit, error/throw, safety cap)
@@ -762,11 +762,11 @@ export async function scrapeUntilStable(
             if (restoreDir && fs.existsSync(restoreDir)) {
                 restoreSnapshot(restoreDir);
                 logger.warn(
-                    "↩️  The update didn't finish, so your lists are unchanged. Try again when you can."
+                    "The update didn't finish, so your lists are unchanged. Try again when you can."
                 );
             } else {
                 logger.warn(
-                    "⚠️  The update didn't finish and your lists may be incomplete. Run it again to rebuild them."
+                    "The update didn't finish and your lists may be incomplete. Run it again to rebuild them."
                 );
             }
         }
@@ -776,7 +776,7 @@ export async function scrapeUntilStable(
 }
 
 // Opposite of getUnfollowers: accounts that follow you that you do NOT follow
-// back (followers − following). Regenerated fresh each run from the current
+// back (followers - following). Regenerated fresh each run from the current
 // followers/following; your "skip" decisions survive via the skip file.
 export async function getToFollow(prune = true): Promise<number> {
     return regenerateCandidates(
@@ -803,13 +803,13 @@ const HOUR_MS = 60 * 60 * 1000;
 const UNFOLLOW_HISTORY_FILE = "unfollow_history.log";
 const FOLLOW_HISTORY_FILE = "follow_history.log";
 
-// When Instagram action-blocks us, wait this long (± jitter) before retrying
+// When Instagram action-blocks us, wait this long (+/- jitter) before retrying
 // the same account, up to this many times (~ covers a multi-hour/day block).
 const BLOCK_BACKOFF_MS = 3 * HOUR_MS; // 3 h
 const MAX_BLOCK_SLEEPS = 16; // ~48 h of patient waiting
 
 // Spacing between consecutive effective actions, derived from MAX_PER_HOUR with
-// ±20% jitter so it never looks robotic. MAX_PER_DAY is NOT used here — it is a
+// +/-20% jitter so it never looks robotic. MAX_PER_DAY is NOT used here - it is a
 // hard cap enforced separately (see msUntilDailyCapResets).
 function getRandomSleepMs(): number {
     if (!(MAX_PER_HOUR > 0)) return 0;
@@ -874,7 +874,7 @@ async function longSleep(
     ms: number,
     reason: string
 ): Promise<void> {
-    logger.info(`😴 ${reason} Sleeping ${(ms / HOUR_MS).toFixed(2)} h...`);
+    logger.info(`${reason} Sleeping ${(ms / HOUR_MS).toFixed(2)} h...`);
     await page.goto("about:blank").catch(() => {});
     await page.waitForTimeout(ms);
 }
@@ -901,7 +901,7 @@ async function unfollowUser(
     ig: InstagramPage,
     retries = 1
 ): Promise<UnfollowResult> {
-    logger.info(`🚫 Unfollowing ${userName}...`);
+    logger.info(`Unfollowing ${userName}...`);
 
     await ig.openProfile(userName);
 
@@ -911,7 +911,7 @@ async function unfollowUser(
         await ig.waitForFollowButton();
     } catch (err) {
         if (await ig.isProfileUnavailable()) {
-            logger.warn(`⚠️  ${userName}: profile not available — skipping.`);
+            logger.warn(`${userName}: profile not available - skipping.`);
             return "unavailable";
         }
         if (await ig.isActionBlocked()) return "action-blocked";
@@ -920,13 +920,13 @@ async function unfollowUser(
 
     // Pre-check the REAL button state before acting. The CSV can be out of date
     // (you may have already unfollowed them, or never followed them), so never
-    // trust the file alone — but WAIT for the button to settle into a definitive
+    // trust the file alone - but WAIT for the button to settle into a definitive
     // label first. Reading it while it's still a blank placeholder used to look
     // like "not following" and wrongly dropped accounts you DO follow.
     const state = await ig.waitForFollowState();
     if (state === "not-following") {
         logger.warn(
-            `⏭️  ${userName}: you are not following them (already unfollowed / list stale) — skipping.`
+            `${userName}: you are not following them (already unfollowed / list stale) - skipping.`
         );
         return "already-not-following";
     }
@@ -935,7 +935,7 @@ async function unfollowUser(
         // block, otherwise keep the account in the CSV to retry later.
         if (await ig.isActionBlocked()) return "action-blocked";
         logger.warn(
-            `❓ ${userName}: follow-button state unreadable — keeping to retry later.`
+            `${userName}: follow-button state unreadable - keeping to retry later.`
         );
         return "failed";
     }
@@ -950,19 +950,19 @@ async function unfollowUser(
     // No popup appears; the only reliable signal is the button flipping to
     // "Follow"/"Seguir". Poll for it instead of waiting on a network request.
     if (await ig.waitUntilNotFollowing(20000)) {
-        logger.info(`✅ Unfollowed ${userName}`);
+        logger.info(`Unfollowed ${userName}`);
         return "unfollowed";
     }
 
-    // Didn't flip: an action block is the most likely reason — check for it.
+    // Didn't flip: an action block is the most likely reason - check for it.
     if (await ig.isActionBlocked()) return "action-blocked";
 
     if (retries > 0) {
-        logger.warn(`❌ ${userName}: still shows as following — retrying once...`);
+        logger.warn(`${userName}: still shows as following - retrying once...`);
         return unfollowUser(userName, ig, retries - 1);
     }
 
-    logger.error(`❌ Could not confirm the unfollow of ${userName}.`);
+    logger.error(`Could not confirm the unfollow of ${userName}.`);
     return "failed";
 }
 
@@ -975,7 +975,7 @@ export async function unfollow(page: Page) {
     const prunedKeep = pruneKeepFileAgainstFollowing();
     if (prunedKeep.length) {
         logger.info(
-            `🧽 Removed ${prunedKeep.length} account(s) from the keep-list ` +
+            `Removed ${prunedKeep.length} account(s) from the keep-list ` +
                 `(${KEEP_FILE}) that you no longer follow: ${prunedKeep.join(", ")}.`
         );
     }
@@ -983,7 +983,7 @@ export async function unfollow(page: Page) {
     const csvPath = path.resolve("data", "unfollowers.csv");
     if (!fs.existsSync(csvPath)) {
         logger.error(
-            '❌ You don\'t have a "to unfollow" list yet. Build it from "Update my lists" first.'
+            'You don\'t have a "to unfollow" list yet. Build it from "Update my lists" first.'
         );
         return;
     }
@@ -993,7 +993,7 @@ export async function unfollow(page: Page) {
         .split(/\r?\n/)
         .filter(Boolean);
     if (lines.length <= 1) {
-        logger.error('❌ Your "to unfollow" list is empty — nothing to do.');
+        logger.error('Your "to unfollow" list is empty - nothing to do.');
         return;
     }
 
@@ -1016,9 +1016,9 @@ export async function unfollow(page: Page) {
         )
         .filter(([marked, user]) => marked === "true" && user)
         .map(([, user]) => user);
-    logger.info(`🔎 ${usersToUnfollow.length} account(s) marked for unfollow.`);
+    logger.info(`${usersToUnfollow.length} account(s) marked for unfollow.`);
     logger.info(
-        `⚙️  Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective unfollows only).`
+        `Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective unfollows only).`
     );
 
     const unfollowedPath = path.resolve("data", "unfollowed.txt");
@@ -1054,7 +1054,7 @@ export async function unfollow(page: Page) {
             await longSleep(
                 page,
                 waitMs,
-                `🛑 Daily cap of ${MAX_PER_DAY} effective unfollows reached today; resuming at 00:00.`
+                `Daily cap of ${MAX_PER_DAY} effective unfollows reached today; resuming at 00:00.`
             );
         }
 
@@ -1066,27 +1066,27 @@ export async function unfollow(page: Page) {
             // One account's navigation/DOM failure must never kill the whole
             // run. Log it, keep it in the CSV ("failed"), and move on.
             logger.error(
-                `❌ ${user}: unexpected error (${
+                `${user}: unexpected error (${
                     (err as Error).message.split("\n")[0]
-                }) — keeping for retry, continuing.`
+                }) - keeping for retry, continuing.`
             );
             result = "failed";
         }
 
-        // Action-blocked: do NOT advance and do NOT count it — back off for a
+        // Action-blocked: do NOT advance and do NOT count it - back off for a
         // few hours and retry the same account.
         if (result === "action-blocked") {
             blockSleeps++;
             if (blockSleeps > MAX_BLOCK_SLEEPS) {
                 logger.error(
-                    `🛑 Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits — stopping. Check the account manually before retrying.`
+                    `Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits - stopping. Check the account manually before retrying.`
                 );
                 break;
             }
             await longSleep(
                 page,
                 withJitter(BLOCK_BACKOFF_MS),
-                `⛔ Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
+                `Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
             );
             continue;
         }
@@ -1106,7 +1106,7 @@ export async function unfollow(page: Page) {
         i++;
 
         if (user === stopUserName) {
-            logger.info(`🛑 Stopping unfollow at ${stopUserName}`);
+            logger.info(`Stopping unfollow at ${stopUserName}`);
             break;
         }
 
@@ -1115,14 +1115,14 @@ export async function unfollow(page: Page) {
             const sleepMs = getRandomSleepMs();
             if (sleepMs > 0) {
                 logger.info(
-                    `⏳ Waiting ${(sleepMs / 60000).toFixed(2)} minutes...`
+                    `Waiting ${(sleepMs / 60000).toFixed(2)} minutes...`
                 );
                 await page.waitForTimeout(sleepMs);
             }
         }
     }
 
-    logger.info("✅ Unfollow process finished for all users.");
+    logger.info("Unfollow process finished for all users.");
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,7 +1142,7 @@ async function followUser(
     ig: InstagramPage,
     retries = 1
 ): Promise<FollowResult> {
-    logger.info(`➕ Following ${userName}...`);
+    logger.info(`Following ${userName}...`);
 
     await ig.openProfile(userName);
 
@@ -1152,7 +1152,7 @@ async function followUser(
         await ig.waitForFollowButton();
     } catch (err) {
         if (await ig.isProfileUnavailable()) {
-            logger.warn(`⚠️  ${userName}: profile not available — skipping.`);
+            logger.warn(`${userName}: profile not available - skipping.`);
             return "unavailable";
         }
         if (await ig.isActionBlocked()) return "action-blocked";
@@ -1163,13 +1163,13 @@ async function followUser(
     // deciding, so a half-rendered button never causes a wrong skip.
     const state = await ig.waitForFollowState();
     if (state === "following") {
-        logger.warn(`⏭️  ${userName}: you already follow them — skipping.`);
+        logger.warn(`${userName}: you already follow them - skipping.`);
         return "already-following";
     }
     if (state === "unknown") {
         if (await ig.isActionBlocked()) return "action-blocked";
         logger.warn(
-            `❓ ${userName}: follow-button state unreadable — keeping to retry later.`
+            `${userName}: follow-button state unreadable - keeping to retry later.`
         );
         return "failed";
     }
@@ -1179,18 +1179,18 @@ async function followUser(
     // Like unfollow, there's no popup: confirm by the button flipping to
     // "Following"/"Siguiendo" (or "Requested" for private accounts).
     if (await ig.waitUntilFollowing(20000)) {
-        logger.info(`✅ Followed ${userName}`);
+        logger.info(`Followed ${userName}`);
         return "followed";
     }
 
     if (await ig.isActionBlocked()) return "action-blocked";
 
     if (retries > 0) {
-        logger.warn(`❌ ${userName}: follow not confirmed — retrying once...`);
+        logger.warn(`${userName}: follow not confirmed - retrying once...`);
         return followUser(userName, ig, retries - 1);
     }
 
-    logger.error(`❌ Could not confirm the follow of ${userName}.`);
+    logger.error(`Could not confirm the follow of ${userName}.`);
     return "failed";
 }
 
@@ -1201,7 +1201,7 @@ export async function followBack(page: Page) {
     const csvPath = path.resolve("data", "to_follow.csv");
     if (!fs.existsSync(csvPath)) {
         logger.error(
-            '❌ You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.'
+            'You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.'
         );
         return;
     }
@@ -1211,7 +1211,7 @@ export async function followBack(page: Page) {
         .split(/\r?\n/)
         .filter(Boolean);
     if (lines.length <= 1) {
-        logger.error('❌ Your "to follow back" list is empty — nothing to do.');
+        logger.error('Your "to follow back" list is empty - nothing to do.');
         return;
     }
 
@@ -1233,9 +1233,9 @@ export async function followBack(page: Page) {
         )
         .filter(([marked, user]) => marked === "true" && user)
         .map(([, user]) => user);
-    logger.info(`🔎 ${usersToFollow.length} account(s) marked to follow.`);
+    logger.info(`${usersToFollow.length} account(s) marked to follow.`);
     logger.info(
-        `⚙️  Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective follows only).`
+        `Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective follows only).`
     );
 
     const followedPath = path.resolve("data", "followed.txt");
@@ -1267,7 +1267,7 @@ export async function followBack(page: Page) {
             await longSleep(
                 page,
                 waitMs,
-                `🛑 Daily cap of ${MAX_PER_DAY} effective follows reached today; resuming at 00:00.`
+                `Daily cap of ${MAX_PER_DAY} effective follows reached today; resuming at 00:00.`
             );
         }
 
@@ -1277,9 +1277,9 @@ export async function followBack(page: Page) {
             result = await followUser(user, ig);
         } catch (err) {
             logger.error(
-                `❌ ${user}: unexpected error (${
+                `${user}: unexpected error (${
                     (err as Error).message.split("\n")[0]
-                }) — keeping for retry, continuing.`
+                }) - keeping for retry, continuing.`
             );
             result = "failed";
         }
@@ -1288,14 +1288,14 @@ export async function followBack(page: Page) {
             blockSleeps++;
             if (blockSleeps > MAX_BLOCK_SLEEPS) {
                 logger.error(
-                    `🛑 Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits — stopping. Check the account manually before retrying.`
+                    `Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits - stopping. Check the account manually before retrying.`
                 );
                 break;
             }
             await longSleep(
                 page,
                 withJitter(BLOCK_BACKOFF_MS),
-                `⛔ Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
+                `Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
             );
             continue;
         }
@@ -1312,7 +1312,7 @@ export async function followBack(page: Page) {
         i++;
 
         if (user === stopUserName) {
-            logger.info(`🛑 Stopping follow at ${stopUserName}`);
+            logger.info(`Stopping follow at ${stopUserName}`);
             break;
         }
 
@@ -1320,14 +1320,14 @@ export async function followBack(page: Page) {
             const sleepMs = getRandomSleepMs();
             if (sleepMs > 0) {
                 logger.info(
-                    `⏳ Waiting ${(sleepMs / 60000).toFixed(2)} minutes...`
+                    `Waiting ${(sleepMs / 60000).toFixed(2)} minutes...`
                 );
                 await page.waitForTimeout(sleepMs);
             }
         }
     }
 
-    logger.info("✅ Follow process finished for all users.");
+    logger.info("Follow process finished for all users.");
 }
 
 // ===========================================================================
@@ -1440,7 +1440,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
             );
             if (firstPending < 0) {
                 logger.info(
-                    `✅ Nothing pending: you already went through this whole list (last: ${last}).`
+                    `Nothing pending: you already went through this whole list (last: ${last}).`
                 );
                 clearProgress(progressFile);
                 return;
@@ -1448,7 +1448,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
             startIndex = firstPending;
             if (startIndex > 0) {
                 logger.info(
-                    `⏩ Resuming after "${last}": ${
+                    `Resuming after "${last}": ${
                         users.length - startIndex
                     } pending of ${users.length}.`
                 );
@@ -1457,7 +1457,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     }
 
     logger.info(
-        `🧭 ${ui.heading}: reviewing ${users.length - startIndex} real profiles.`
+        `${ui.heading}: reviewing ${users.length - startIndex} real profiles.`
     );
 
     const barArgBase = {
@@ -1503,7 +1503,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     async function finishReview() {
         if (finished) return;
         finished = true;
-        logger.info("🏁 Review finished.");
+        logger.info("Review finished.");
         resolveDone();
     }
 
@@ -1584,15 +1584,15 @@ export async function reviewUnfollowers(
             decisionFile: KEEP_FILE,
             progressFile: PROGRESS_UNFOLLOW_FILE,
             missingMsg:
-                '❌ You don\'t have a "to unfollow" list yet. Build it from "Update my lists" first.',
-            emptyMsg: "✅ No accounts to review for this choice.",
+                'You don\'t have a "to unfollow" list yet. Build it from "Update my lists" first.',
+            emptyMsg: "No accounts to review for this choice.",
             heading: "Unfollow / Keep",
-            primaryLabel: "✖ Unfollow",
-            secondaryLabel: "✓ Keep",
+            primaryLabel: "Unfollow",
+            secondaryLabel: "Keep",
             primaryColor: "#e0245e",
             secondaryColor: "#17bf63",
-            logYes: "🚫 Unfollow",
-            logNo: "✅ Keep (whitelist)",
+            logYes: "Unfollow",
+            logNo: "Keep (whitelist)",
         },
         scope
     );
@@ -1611,15 +1611,15 @@ export async function reviewToFollow(
             decisionFile: SKIP_FILE,
             progressFile: PROGRESS_FOLLOW_FILE,
             missingMsg:
-                '❌ You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.',
-            emptyMsg: "✅ No accounts to review for this choice.",
+                'You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.',
+            emptyMsg: "No accounts to review for this choice.",
             heading: "Follow / Skip",
-            primaryLabel: "✓ Follow",
-            secondaryLabel: "✖ Skip",
+            primaryLabel: "Follow",
+            secondaryLabel: "Skip",
             primaryColor: "#17bf63",
             secondaryColor: "#8899a6",
-            logYes: "➕ Follow",
-            logNo: "⏭️ Skip",
+            logYes: "Follow",
+            logNo: "Skip",
         },
         scope
     );
