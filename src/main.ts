@@ -58,7 +58,12 @@ function printMainMenu(): void {
     console.log(`1) Get followers`);
     console.log(`2) Get following`);
     console.log(`3) Get unfollowers (build the list)`);
-    console.log(`4) Run 1, 2 and 3 in a loop until the lists are complete`);
+    console.log(
+        `4) Full refresh: scrape followers/following until complete, then rebuild`
+    );
+    console.log(
+        `   unfollowers + to-follow (backs up first; keeps new data only if it finished well)`
+    );
     console.log(`5) Unfollow the accounts marked to unfollow`);
     console.log(`6) Get accounts to follow back (build the list)`);
     console.log(`7) Follow the accounts marked to follow`);

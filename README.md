@@ -159,6 +159,21 @@ act on, only the ones you chose to keep/skip, or all of them.
 > `scrapeUntilStable`. It logs every round's totals (so you can see it
 > progressing, not stuck) and warns at the end if the collected totals still
 > don't match the profile counts.
+>
+> **Crash-safe (backup + commit-or-rollback).** Because option 4 clears your
+> lists, it first copies the current good files (`followers.txt`,
+> `following.txt`, `unfollowers.csv`, `to_follow.csv`, `keep_following.txt`,
+> `skip_follow.txt`) into `data/backups/<timestamp>/`. The freshly-scraped files
+> are kept **only if the scan finished well** (both lists completed or
+> stabilised). If the program is cut off, rate-limited, or errors out, the
+> previous good snapshot is **restored** — a bad run never replaces good data
+> with partial data. Only on a clean finish does it prune stale keep/skip
+> decisions and rebuild **both** candidate lists (unfollowers **and**
+> to-follow). Pruned decisions are also appended to
+> `data/backups/removed_decisions.log` so a wrong prune is always recoverable.
+> The newest 10 backups are kept; older ones are deleted automatically. (A hard
+> kill — e.g. closing the terminal — can't run the restore; in that rare case
+> copy the files back from the latest `data/backups/<timestamp>/` by hand.)
 
 ### Option 3 — unfollowers CSV
 
