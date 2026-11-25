@@ -557,6 +557,9 @@ async function runFullScan(
     let doneFollowers = false;
     let doneFollowing = false;
     let rateLimited = false;
+    // How many times we've hit a rate-limit this scan and waited it out. Capped
+    // so the automatic waiting can't go on literally forever.
+    let rateLimitSleeps = 0;
 
     while (
         !(doneFollowers && doneFollowing) &&
@@ -596,13 +599,28 @@ async function runFullScan(
             }
         } catch (err) {
             if (err instanceof RateLimitError) {
-                rateLimited = true;
+                // A real rate-limit (429 on the list fetch, or the suggestions
+                // fallback). Don't stop - wait it out and retry automatically, so
+                // the update can be left running unattended until Instagram lets
+                // the list through again.
+                rateLimitSleeps++;
+                if (rateLimitSleeps > MAX_BLOCK_SLEEPS) {
+                    rateLimited = true;
+                    logger.warn(
+                        "Instagram is still rate-limiting after a long wait, so I stopped. Try the update again later."
+                    );
+                    break;
+                }
+                const waitMs = withJitter(BLOCK_BACKOFF_MS);
+                const hours = (waitMs / HOUR_MS).toFixed(1);
                 logger.warn(
-                    "Instagram rate-limited your lists, so I stopped to avoid " +
-                        "making it worse. This is a cool-down - wait a few hours " +
-                        "before running the update again."
+                    `Instagram rate-limited your lists (a cool-down). Waiting about ${hours}h, then I'll continue automatically - you can leave this running.`
                 );
-                break;
+                await page.waitForTimeout(waitMs);
+                // A forced wait isn't a productive attempt: don't spend a round of
+                // the budget on it, and skip the between-rounds cooldown below.
+                round--;
+                continue;
             }
             // Any other failure here (most often a list modal whose rows never
             // loaded in time) is treated as an INCOMPLETE round, not a fatal
