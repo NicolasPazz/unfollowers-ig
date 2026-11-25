@@ -611,12 +611,14 @@ async function runFullScan(
                     );
                     break;
                 }
-                const waitMs = withJitter(BLOCK_BACKOFF_MS);
-                const hours = (waitMs / HOUR_MS).toFixed(1);
-                logger.warn(
-                    `Instagram rate-limited your lists (a cool-down). Waiting about ${hours}h, then I'll continue automatically - you can leave this running.`
+                // Park on a blank page while we wait (same as the unfollow sleep):
+                // it drops the heavy Instagram list from memory and leaves Chrome
+                // sitting idle on about:blank instead of a frozen, spinning modal.
+                await longSleep(
+                    page,
+                    withJitter(BLOCK_BACKOFF_MS),
+                    "Instagram rate-limited your lists (a cool-down); I'll continue automatically afterward - you can leave this running."
                 );
-                await page.waitForTimeout(waitMs);
                 // A forced wait isn't a productive attempt: don't spend a round of
                 // the budget on it, and skip the between-rounds cooldown below.
                 round--;
