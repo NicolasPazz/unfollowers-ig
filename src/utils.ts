@@ -325,24 +325,36 @@ function mergeUsernames(fileName: string, scraped: string[]): number {
     return added;
 }
 
-// Returns how many NEW accounts were added to following.txt this call.
+// Result of one scrape pass: how many NEW accounts it added to the file, and
+// whether the list scrolled all the way to a clean bottom (complete) or was cut
+// short (incomplete - a wedged loader or the safety cap). The caller uses
+// `complete` to tell "nothing new because there's nothing left" (complete) apart
+// from "nothing new because the pass got interrupted" (incomplete).
+export interface ScrapePass {
+    added: number;
+    complete: boolean;
+}
+
+// Scrapes who you follow into following.txt (one pass).
 export async function getFollowing(
     page: Page,
     username: string
-): Promise<number> {
+): Promise<ScrapePass> {
     const ig = new InstagramPage(page);
-    await ig.openFollowingList(username);
-    return mergeUsernames("following.txt", await ig.extractListUsernames());
+    const complete = await ig.openFollowingList(username);
+    const added = mergeUsernames("following.txt", await ig.extractListUsernames());
+    return { added, complete };
 }
 
-// Returns how many NEW accounts were added to followers.txt this call.
+// Scrapes who follows you into followers.txt (one pass).
 export async function getFollowers(
     page: Page,
     username: string
-): Promise<number> {
+): Promise<ScrapePass> {
     const ig = new InstagramPage(page);
-    await ig.openFollowersList(username);
-    return mergeUsernames("followers.txt", await ig.extractListUsernames());
+    const complete = await ig.openFollowersList(username);
+    const added = mergeUsernames("followers.txt", await ig.extractListUsernames());
+    return { added, complete };
 }
 
 // Returns how many NEW unfollowers were appended to the CSV this call.
@@ -556,9 +568,16 @@ async function runFullScan(
 
         let fAdded = 0;
         let gAdded = 0;
+        // True if any list we scraped this round was cut short before reaching
+        // its clean bottom (a wedged loader or the scroll safety cap). An
+        // incomplete pass that adds 0 is NOT evidence the list is exhausted, so
+        // it must not count toward the "stopped changing" stop limit below.
+        let roundIncomplete = false;
         try {
             if (!doneFollowers) {
-                fAdded = await getFollowers(page, username);
+                const pass = await getFollowers(page, username);
+                fAdded = pass.added;
+                if (!pass.complete) roundIncomplete = true;
                 const size = readUserSet("followers.txt").size;
                 if (categoryComplete(size, target.followers)) {
                     doneFollowers = true;
@@ -567,7 +586,9 @@ async function runFullScan(
             }
 
             if (!doneFollowing) {
-                gAdded = await getFollowing(page, username);
+                const pass = await getFollowing(page, username);
+                gAdded = pass.added;
+                if (!pass.complete) roundIncomplete = true;
                 const size = readUserSet("following.txt").size;
                 if (categoryComplete(size, target.following)) {
                     doneFollowing = true;
@@ -602,10 +623,22 @@ async function runFullScan(
 
         // The stop counter looks ONLY at the lists that still haven't reached
         // their target (the ones actually being scraped this round). A list that
-        // is already complete contributes 0 because it is skipped. If every
-        // still-incomplete list added nothing new this round, it's an "empty round".
+        // is already complete contributes 0 because it is skipped.
+        //
+        //  - Added something new    -> real progress, reset the counter.
+        //  - Added nothing, clean   -> a true empty round; count it. Enough of
+        //                              these in a row means the lists stopped
+        //                              changing and we can stop.
+        //  - Added nothing, but the pass was cut short (wedged loader / safety
+        //    cap) -> inconclusive. Leave the counter untouched and try again;
+        //    the empty result doesn't mean the list is exhausted, so it must not
+        //    push us toward stopping. (maxRounds still caps total attempts.)
         const activeNew = fAdded + gAdded;
-        zeroRounds = activeNew === 0 ? zeroRounds + 1 : 0;
+        if (activeNew > 0) {
+            zeroRounds = 0;
+        } else if (!roundIncomplete) {
+            zeroRounds++;
+        }
 
         const willRunAnother =
             !(doneFollowers && doneFollowing) &&

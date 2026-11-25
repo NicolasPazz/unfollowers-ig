@@ -205,14 +205,16 @@ export class InstagramPage {
 
     // -------------------------------------------------------------- lists
 
-    async openFollowersList(username: string): Promise<void> {
+    // Returns whether the list scrolled all the way to a clean bottom.
+    async openFollowersList(username: string): Promise<boolean> {
         await this.openProfile(username);
-        await this.openListModal(SELECTORS.followersLink);
+        return this.openListModal(SELECTORS.followersLink);
     }
 
-    async openFollowingList(username: string): Promise<void> {
+    // Returns whether the list scrolled all the way to a clean bottom.
+    async openFollowingList(username: string): Promise<boolean> {
         await this.openProfile(username);
-        await this.openListModal(SELECTORS.followingLink);
+        return this.openListModal(SELECTORS.followingLink);
     }
 
     // Opens a followers/following modal and guards against the "Suggestions for
@@ -226,7 +228,8 @@ export class InstagramPage {
     // keeps showing the real followers. We don't use those follow states anyway
     // (usernames come from each row's href), so we ignore friendships 429s
     // entirely and decide purely from the fallback UI text + per-row filtering.
-    private async openListModal(linkSelector: string): Promise<void> {
+    // Returns whether the scroll finished cleanly (see scrollListToBottom).
+    private async openListModal(linkSelector: string): Promise<boolean> {
         await this.page.waitForSelector(linkSelector, { timeout: TIMING.listWaitMs });
         await this.page.click(linkSelector);
         // Wait for the modal's first rows (or the suggestions fallback).
@@ -244,7 +247,7 @@ export class InstagramPage {
             );
         }
 
-        await this.scrollListToBottom();
+        const complete = await this.scrollListToBottom();
 
         // If it degraded to the suggestions/empty state while loading more rows,
         // stop. (Individual suggestion rows appended to a real list are dropped
@@ -254,6 +257,7 @@ export class InstagramPage {
                 "The list degraded to 'Suggestions for you' while loading - Instagram rate-limited it mid-scroll. Wait a while and try again."
             );
         }
+        return complete;
     }
 
     // True when the modal is showing the rate-limit "Suggestions for you"
@@ -268,7 +272,11 @@ export class InstagramPage {
         return TEXT.listEmptyState.test(text);
     }
 
-    private async scrollListToBottom(): Promise<void> {
+    // Returns TRUE only if it finished cleanly - it reached the real bottom of
+    // the list and the row count held steady. Returns FALSE if the pass was cut
+    // short (Instagram's loader wedged mid-list, or the safety cap hit), i.e. the
+    // list is probably incomplete and worth another pass.
+    private async scrollListToBottom(): Promise<boolean> {
         // Fresh accumulator for this modal: we capture usernames on every scroll
         // step below so virtualized (recycled) rows aren't lost.
         this.scrolledUsernames = new Set<string>();
@@ -372,7 +380,7 @@ export class InstagramPage {
                         `List stopped loading new accounts (captured ${captured}); moving on.`
                     );
                     await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
-                    return;
+                    return false; // wedged: incomplete pass
                 }
                 continue;
             }
@@ -384,12 +392,13 @@ export class InstagramPage {
                     `Reached end of scroll (${captured} unique accounts captured, ${count} rows in DOM)`
                 );
                 await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
-                return;
+                return true; // reached the real bottom cleanly
             }
         }
         logger.warn(
             "Scroll safety limit reached; continuing with what loaded."
         );
+        return false; // hit the safety cap: incomplete pass
     }
 
     // In-page: returns the hrefs of the REAL (non-suggestion) rows currently in
