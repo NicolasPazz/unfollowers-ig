@@ -310,11 +310,16 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
     } catch (err) {
         if (err instanceof RateLimitError) {
             console.log(
-                `\nInstagram is rate-limiting you (429). ${err.message}\n` +
-                    `   Nothing was saved from the blocked list. Wait a while and try again.`
+                "\nInstagram is limiting requests right now, so the action stopped " +
+                    "before finishing. Nothing was changed. Wait a while and try again."
             );
         } else {
-            throw err;
+            // Catch-all so an unexpected hiccup ends with a plain sentence, not a
+            // raw stack trace. Anything that touches your lists (option 1) rolls
+            // itself back before reaching here, so your saved data is safe.
+            console.log(
+                "\nSomething interrupted that before it could finish. Try again in a bit."
+            );
         }
     } finally {
         await browser.close();

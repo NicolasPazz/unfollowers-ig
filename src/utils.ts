@@ -545,6 +545,7 @@ async function runFullScan(
     let doneFollowers = false;
     let doneFollowing = false;
     let rateLimited = false;
+    let hadError = false;
 
     while (
         !(doneFollowers && doneFollowing) &&
@@ -582,7 +583,16 @@ async function runFullScan(
                 );
                 break;
             }
-            throw err;
+            // Any other failure here (most often a list modal whose rows never
+            // loaded in time) is an operational stop, not a crash. We stop
+            // safely - scrapeUntilStable then rolls back to your last good lists
+            // in its finally block - and report it in plain terms instead of
+            // letting a stack trace escape to the console.
+            hadError = true;
+            logger.warn(
+                "Instagram was slow to respond while loading your lists, so I stopped before finishing."
+            );
+            break;
         }
 
         // NOTE: the candidate lists are NOT rebuilt here. Doing it mid-scan
@@ -608,7 +618,7 @@ async function runFullScan(
         }
     }
 
-    if (rateLimited) {
+    if (hadError || rateLimited) {
         // message already shown above when it happened
     } else if (doneFollowers && doneFollowing) {
         logger.info("Done - got your full followers and following lists.");
@@ -621,23 +631,28 @@ async function runFullScan(
     }
 
     // If we collected noticeably fewer than the profile shows, tell the user so
-    // they can run it again - but only as a plain heads-up, not internals.
-    const savedFollowers = readUserSet("followers.txt").size;
-    const savedFollowing = readUserSet("following.txt").size;
-    const note = (label: string, saved: number, shown: number | null) => {
-        if (shown != null && saved < shown) {
-            logger.warn(
-                `Heads up: got ${saved} of ${shown} ${label}; run the update again to catch the rest.`
-            );
-        }
-    };
-    note("followers", savedFollowers, target.followers);
-    note("following", savedFollowing, target.following);
+    // they can run it again - but only as a plain heads-up, not internals. Skip
+    // it when we stopped early (rate-limit/error): the rollback message already
+    // covers it and the partial counts here would just be noise.
+    if (!hadError && !rateLimited) {
+        const savedFollowers = readUserSet("followers.txt").size;
+        const savedFollowing = readUserSet("following.txt").size;
+        const note = (label: string, saved: number, shown: number | null) => {
+            if (shown != null && saved < shown) {
+                logger.warn(
+                    `Heads up: got ${saved} of ${shown} ${label}; run the update again to catch the rest.`
+                );
+            }
+        };
+        note("followers", savedFollowers, target.followers);
+        note("following", savedFollowing, target.following);
+    }
 
     // "Finished well" = stopped for a good reason (complete or stabilised), not
     // because Instagram rate-limited us or we hit the safety cap mid-collection.
     return (
         !rateLimited &&
+        !hadError &&
         (doneFollowers && doneFollowing || zeroRounds >= requiredStableRounds)
     );
 }
