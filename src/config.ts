@@ -38,6 +38,7 @@ export const TIMING = {
     scrollJiggleMs: 300, // pause after a "jiggle" nudge that re-triggers loading
     scrollEndSettleMs: 1000, // pause after reaching the end of a list
     scrollStableRounds: 8, // consecutive no-change rounds that mean "done"
+    scrollStallRounds: 20, // no-new-account rounds while still "loading"/not at bottom before we assume the list is wedged and move on
     scrollMaxRounds: 6000, // hard safety cap on scroll iterations
 } as const;
 

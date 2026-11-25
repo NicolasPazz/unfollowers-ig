@@ -308,12 +308,16 @@ export class InstagramPage {
 
         let lastCount = -1;
         let stableRounds = 0;
+        let noProgressRounds = 0;
         const REQUIRED_STABLE = TIMING.scrollStableRounds;
+        const STALL_LIMIT = TIMING.scrollStallRounds;
 
         for (let i = 0; i < TIMING.scrollMaxRounds; i++) {
-            // Every few stalled rounds, jiggle up then back down to wake up
-            // Instagram's loader instead of sitting pinned at the bottom.
-            if (stableRounds > 0 && stableRounds % 3 === 0) {
+            // Every few rounds WITHOUT new accounts, jiggle up then back down to
+            // wake up Instagram's loader instead of sitting pinned at the bottom.
+            // Keyed off no-progress (not stableRounds) so it fires during a real
+            // stall - including when the spinner is stuck spinning.
+            if (noProgressRounds > 0 && noProgressRounds % 3 === 0) {
                 await scrollStep(true);
                 await this.page.waitForTimeout(TIMING.scrollJiggleMs);
             }
@@ -339,13 +343,29 @@ export class InstagramPage {
             // count would look "stable" long before the list is actually done.
             const captured = this.scrolledUsernames.size;
             if (captured !== lastCount) {
-                // New unique users appeared: keep going.
+                // New unique users appeared: real progress, reset both counters.
                 lastCount = captured;
                 stableRounds = 0;
+                noProgressRounds = 0;
                 continue;
             }
+
+            // No new unique users this round.
+            noProgressRounds++;
+
             if (loading || !atBottom) {
-                // Still fetching, or not truly at the bottom yet.
+                // Still fetching, or not truly at the bottom yet - normally we'd
+                // keep going. But if we've gone this many rounds with no new
+                // accounts while "loading" never resolves, Instagram's spinner is
+                // wedged (spins forever without fetching more). Stop waiting and
+                // move on with what loaded instead of burning the whole budget.
+                if (noProgressRounds >= STALL_LIMIT) {
+                    logger.info(
+                        `List stopped loading new accounts (captured ${captured}); moving on.`
+                    );
+                    await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
+                    return;
+                }
                 stableRounds = 0;
                 continue;
             }
