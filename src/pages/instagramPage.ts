@@ -309,17 +309,22 @@ export class InstagramPage {
         let lastCount = -1;
         let stableRounds = 0;
         let noProgressRounds = 0;
+        let sinceJiggle = 0;
         const REQUIRED_STABLE = TIMING.scrollStableRounds;
         const STALL_LIMIT = TIMING.scrollStallRounds;
 
         for (let i = 0; i < TIMING.scrollMaxRounds; i++) {
-            // Every few rounds WITHOUT new accounts, jiggle up then back down to
-            // wake up Instagram's loader instead of sitting pinned at the bottom.
-            // Keyed off no-progress (not stableRounds) so it fires during a real
-            // stall - including when the spinner is stuck spinning.
-            if (noProgressRounds > 0 && noProgressRounds % 3 === 0) {
+            // During a stall (no new accounts), every few rounds jiggle up then
+            // back down to wake Instagram's loader instead of sitting pinned at
+            // the bottom. Fires only mid-stall (noProgressRounds > 0), never
+            // during a clean finish, and on its own cadence so it keeps trying
+            // even though the jiggle round itself doesn't count as a stall round.
+            sinceJiggle++;
+            const didJiggle = noProgressRounds > 0 && sinceJiggle >= 3;
+            if (didJiggle) {
                 await scrollStep(true);
                 await this.page.waitForTimeout(TIMING.scrollJiggleMs);
+                sinceJiggle = 0;
             }
             const atBottom = await scrollStep(false);
             await this.page.waitForTimeout(TIMING.scrollStepMs);
@@ -343,22 +348,25 @@ export class InstagramPage {
             // count would look "stable" long before the list is actually done.
             const captured = this.scrolledUsernames.size;
             if (captured !== lastCount) {
-                // New unique users appeared: real progress, reset both counters.
+                // New unique users appeared: real progress, reset every counter.
                 lastCount = captured;
                 stableRounds = 0;
                 noProgressRounds = 0;
                 continue;
             }
 
-            // No new unique users this round.
-            noProgressRounds++;
-
             if (loading || !atBottom) {
-                // Still fetching, or not truly at the bottom yet - normally we'd
-                // keep going. But if we've gone this many rounds with no new
-                // accounts while "loading" never resolves, Instagram's spinner is
-                // wedged (spins forever without fetching more). Stop waiting and
-                // move on with what loaded instead of burning the whole budget.
+                // No new accounts and we're not cleanly done (still fetching, or
+                // not at the bottom yet). A round where we just jiggled gets a
+                // free pass: we only nudged the loader, so let it respond before
+                // judging it - the jiggle round must NOT count as a stall round.
+                stableRounds = 0;
+                if (didJiggle) continue;
+                noProgressRounds++;
+                // If this many non-jiggle rounds pass with no new accounts while
+                // it never settles, Instagram's spinner is wedged (spins forever
+                // without fetching more). Stop waiting and move on with what
+                // loaded instead of burning the whole round budget.
                 if (noProgressRounds >= STALL_LIMIT) {
                     logger.info(
                         `List stopped loading new accounts (captured ${captured}); moving on.`
@@ -366,10 +374,10 @@ export class InstagramPage {
                     await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
                     return;
                 }
-                stableRounds = 0;
                 continue;
             }
-            // No new unique users, nothing loading, and we are at the bottom.
+            // No new accounts, nothing loading, and we are at the bottom: done.
+            noProgressRounds = 0;
             stableRounds++;
             if (stableRounds >= REQUIRED_STABLE) {
                 logger.info(
