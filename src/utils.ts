@@ -557,7 +557,6 @@ async function runFullScan(
     let doneFollowers = false;
     let doneFollowing = false;
     let rateLimited = false;
-    let hadError = false;
 
     while (
         !(doneFollowers && doneFollowing) &&
@@ -605,15 +604,15 @@ async function runFullScan(
                 break;
             }
             // Any other failure here (most often a list modal whose rows never
-            // loaded in time) is an operational stop, not a crash. We stop
-            // safely - scrapeUntilStable then rolls back to your last good lists
-            // in its finally block - and report it in plain terms instead of
-            // letting a stack trace escape to the console.
-            hadError = true;
+            // loaded in time) is treated as an INCOMPLETE round, not a fatal
+            // error: we skip this attempt and let the loop try again next round
+            // (maxRounds still caps total attempts). Marking the round incomplete
+            // keeps an empty result from counting toward the stop limit, and not
+            // re-throwing keeps a stack trace off the console.
+            roundIncomplete = true;
             logger.warn(
-                "Instagram was slow to respond while loading your lists, so I stopped before finishing."
+                "Instagram was slow to respond while loading your lists; I'll try that part again."
             );
-            break;
         }
 
         // NOTE: the candidate lists are NOT rebuilt here. Doing it mid-scan
@@ -651,7 +650,7 @@ async function runFullScan(
         }
     }
 
-    if (hadError || rateLimited) {
+    if (rateLimited) {
         // message already shown above when it happened
     } else if (doneFollowers && doneFollowing) {
         logger.info("Done - got your full followers and following lists.");
@@ -665,9 +664,9 @@ async function runFullScan(
 
     // If we collected noticeably fewer than the profile shows, tell the user so
     // they can run it again - but only as a plain heads-up, not internals. Skip
-    // it when we stopped early (rate-limit/error): the rollback message already
-    // covers it and the partial counts here would just be noise.
-    if (!hadError && !rateLimited) {
+    // it when we stopped early (rate-limit): the rollback message already covers
+    // it and the partial counts here would just be noise.
+    if (!rateLimited) {
         const savedFollowers = readUserSet("followers.txt").size;
         const savedFollowing = readUserSet("following.txt").size;
         const note = (label: string, saved: number, shown: number | null) => {
@@ -685,7 +684,6 @@ async function runFullScan(
     // because Instagram rate-limited us or we hit the safety cap mid-collection.
     return (
         !rateLimited &&
-        !hadError &&
         (doneFollowers && doneFollowing || zeroRounds >= requiredStableRounds)
     );
 }
