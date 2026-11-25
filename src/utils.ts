@@ -598,8 +598,9 @@ async function runFullScan(
             if (err instanceof RateLimitError) {
                 rateLimited = true;
                 logger.warn(
-                    "Instagram is limiting requests right now, so I stopped to " +
-                        "avoid messing up your lists. Try the update again in a while."
+                    "Instagram rate-limited your lists, so I stopped to avoid " +
+                        "making it worse. This is a cool-down - wait a few hours " +
+                        "before running the update again."
                 );
                 break;
             }

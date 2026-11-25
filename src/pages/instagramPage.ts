@@ -1,8 +1,8 @@
-import { Page } from "playwright";
+import { Page, Response } from "playwright";
 import fs from "fs";
 import { logger } from "../logger.ts";
 import { COOKIES_PATH, TIMING } from "../config.ts";
-import { SELECTORS, TEXT, IG } from "./selectors.ts";
+import { SELECTORS, TEXT, IG, LIST_FETCH_URL } from "./selectors.ts";
 
 // Thrown when Instagram rate-limits the followers/following list (HTTP 429 on a
 // friendships endpoint, or the modal falling back to "Suggestions for you").
@@ -217,47 +217,86 @@ export class InstagramPage {
         return this.openListModal(SELECTORS.followingLink);
     }
 
-    // Opens a followers/following modal and guards against the "Suggestions for
-    // you" rate-limit fallback - but ONLY by the modal's TEXT, never by a 429.
+    // Opens a followers/following modal and detects a real rate-limit two ways:
+    // the "Suggestions for you" fallback TEXT, and a 429 on the list-fetch GET.
     //
-    // Why not 429: the real list loads via GET /api/v1/friendships/{id}/
+    // About the 429: the real list loads via GET /api/v1/friendships/{id}/
     // followers|following/, but each visible row also triggers a POST
     // /api/v1/friendships/show_many/ that batch-fetches the follow-button state.
-    // That `show_many` POST returns 429 very easily and INDEPENDENTLY of the
-    // list, so a 429 there does NOT mean the list is suggestions - Instagram
-    // keeps showing the real followers. We don't use those follow states anyway
-    // (usernames come from each row's href), so we ignore friendships 429s
-    // entirely and decide purely from the fallback UI text + per-row filtering.
+    // The `show_many` POST 429s very easily and INDEPENDENTLY of the list, and we
+    // don't use its follow states anyway (usernames come from each row's href),
+    // so we ignore it. A 429 on the list-fetch GET itself is different: the modal
+    // just spins forever with no rows and no fallback text, so we watch for that
+    // specific response (LIST_FETCH_URL) and treat it as a rate-limit to back off.
     // Returns whether the scroll finished cleanly (see scrollListToBottom).
     private async openListModal(linkSelector: string): Promise<boolean> {
-        await this.page.waitForSelector(linkSelector, { timeout: TIMING.listWaitMs });
-        await this.page.click(linkSelector);
-        // Wait for the modal's first rows (or the suggestions fallback).
-        await this.page
-            .waitForSelector(SELECTORS.listUsernameLinks, { timeout: TIMING.listWaitMs })
-            .catch(() => {});
-        await this.page.waitForTimeout(TIMING.listModalSettleMs);
+        // Watch the network for a 429 on the real list-fetch GET. When Instagram
+        // rate-limits that endpoint the modal just shows a spinner forever (no
+        // empty-state text), so without this the pass would only ever look like a
+        // generic slow-load timeout - and get retried in minutes - instead of the
+        // hours-long backoff a real rate-limit needs.
+        let rateLimitedUrl: string | null = null;
+        const onResponse = (resp: Response) => {
+            try {
+                if (resp.status() === 429 && LIST_FETCH_URL.test(resp.url())) {
+                    rateLimitedUrl = resp.url();
+                }
+            } catch {
+                /* ignore malformed response events */
+            }
+        };
+        this.page.on("response", onResponse);
 
-        // Real fallback signal: the empty-state text ("Aquí verás a todas las
-        // personas...") that Instagram shows INSTEAD of the real list when it
-        // truly degraded to suggestions. If real rows are present, this is false.
-        if (await this.isSuggestionsFallback()) {
-            throw new RateLimitError(
-                "The list opened as 'Suggestions for you' (no real results) - Instagram's rate-limit fallback. Wait a while and try again."
+        const rateLimit = () =>
+            new RateLimitError(
+                "Instagram rate-limited your followers/following list (HTTP 429). " +
+                    "This is a cool-down, not a quick hiccup - wait a few hours before trying again."
             );
-        }
 
-        const complete = await this.scrollListToBottom();
+        try {
+            await this.page.waitForSelector(linkSelector, { timeout: TIMING.listWaitMs });
+            await this.page.click(linkSelector);
+            // Wait for the modal's first rows (or the suggestions fallback).
+            await this.page
+                .waitForSelector(SELECTORS.listUsernameLinks, { timeout: TIMING.listWaitMs })
+                .catch(() => {});
+            await this.page.waitForTimeout(TIMING.listModalSettleMs);
 
-        // If it degraded to the suggestions/empty state while loading more rows,
-        // stop. (Individual suggestion rows appended to a real list are dropped
-        // by extractListUsernames' per-row text filter instead.)
-        if (await this.isSuggestionsFallback()) {
-            throw new RateLimitError(
-                "The list degraded to 'Suggestions for you' while loading - Instagram rate-limited it mid-scroll. Wait a while and try again."
-            );
+            if (rateLimitedUrl) throw rateLimit();
+
+            // Real fallback signal: the empty-state text ("Aquí verás a todas las
+            // personas...") that Instagram shows INSTEAD of the real list when it
+            // truly degraded to suggestions. If real rows are present, this is false.
+            if (await this.isSuggestionsFallback()) {
+                throw new RateLimitError(
+                    "The list opened as 'Suggestions for you' (no real results) - Instagram's rate-limit fallback. Wait a few hours before trying again."
+                );
+            }
+
+            const complete = await this.scrollListToBottom();
+
+            if (rateLimitedUrl) throw rateLimit();
+
+            // If it degraded to the suggestions/empty state while loading more rows,
+            // stop. (Individual suggestion rows appended to a real list are dropped
+            // by extractListUsernames' per-row text filter instead.)
+            if (await this.isSuggestionsFallback()) {
+                throw new RateLimitError(
+                    "The list degraded to 'Suggestions for you' while loading - Instagram rate-limited it mid-scroll. Wait a few hours before trying again."
+                );
+            }
+            return complete;
+        } catch (err) {
+            // However the failure surfaced (most often a timeout waiting for rows
+            // that never came), if we saw a 429 on the list fetch it IS a rate
+            // limit - report it as one so the scan backs off instead of retrying.
+            if (rateLimitedUrl && !(err instanceof RateLimitError)) {
+                throw rateLimit();
+            }
+            throw err;
+        } finally {
+            this.page.off("response", onResponse);
         }
-        return complete;
     }
 
     // True when the modal is showing the rate-limit "Suggestions for you"

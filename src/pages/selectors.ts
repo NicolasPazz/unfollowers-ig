@@ -88,9 +88,13 @@ export const TEXT = {
         /sugerencias?\s+para\s+ti|siguen esta cuenta|sigue esta cuenta|suggested for you|follows? you|followed by/i,
 } as const;
 
-// Instagram API paths whose 429 means we are being rate-limited (and the modal
-// will fall back to "Suggestions for you").
-export const RATE_LIMIT_URL = /\/api\/v1\/friendships\//i;
+// The GET request that actually loads a followers/following list. A 429 on THIS
+// is a reliable "Instagram rate-limited the real list" signal and means we
+// should back off for hours. It deliberately does NOT match the separate
+// /api/v1/friendships/show_many/ POST (per-row follow-button state), which 429s
+// easily and independently of the list and must be ignored.
+export const LIST_FETCH_URL =
+    /\/api\/v1\/friendships\/\d+\/(followers|following)\//i;
 
 // Instagram endpoints the automation relies on.
 export const IG = {

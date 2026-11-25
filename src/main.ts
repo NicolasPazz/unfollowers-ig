@@ -310,8 +310,8 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
     } catch (err) {
         if (err instanceof RateLimitError) {
             console.log(
-                "\nInstagram is limiting requests right now, so the action stopped " +
-                    "before finishing. Nothing was changed. Wait a while and try again."
+                "\nInstagram rate-limited you, so the action stopped before finishing. " +
+                    "Nothing was changed. This is a cool-down - wait a few hours before trying again."
             );
         } else {
             // Catch-all so an unexpected hiccup ends with a plain sentence, not a
