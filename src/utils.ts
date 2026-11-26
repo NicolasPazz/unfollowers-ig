@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import { logger } from "./logger.ts";
 import { InstagramPage, RateLimitError } from "./pages/instagramPage.ts";
-import { MAX_PER_DAY, MAX_PER_HOUR } from "./config.ts";
+import { MAX_PER_DAY, MAX_PER_HOUR, DAILY_RESET_HOUR } from "./config.ts";
 
 // Decision files: usernames you chose to NOT act on. They outlive the
 // regenerated CSVs, so your choices survive even when the candidate lists are
@@ -863,40 +863,50 @@ function recordAction(fileName: string): void {
     );
 }
 
-// Count of EFFECTIVE actions logged since local midnight today.
+// Start of the current cap-window: the most recent local DAILY_RESET_HOUR. If
+// it's now before that hour, the window opened at that hour the previous day.
+// (Default DAILY_RESET_HOUR = 0 makes this plain local midnight.)
+function capWindowStart(now: Date): number {
+    const start = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate(),
+        DAILY_RESET_HOUR,
+        0,
+        0,
+        0
+    );
+    if (start.getTime() > now.getTime()) start.setDate(start.getDate() - 1);
+    return start.getTime();
+}
+
+// A "HH:00" label for the reset hour, used in the sleep messages.
+const RESET_LABEL = `${String(DAILY_RESET_HOUR).padStart(2, "0")}:00`;
+
+// Count of EFFECTIVE actions logged in the current cap-window (since the last
+// local DAILY_RESET_HOUR).
 function actionsToday(fileName: string): number {
     const p = path.resolve("data", fileName);
     if (!fs.existsSync(p)) return 0;
-    const n = new Date();
-    const midnight = new Date(
-        n.getFullYear(),
-        n.getMonth(),
-        n.getDate()
-    ).getTime();
+    const windowStart = capWindowStart(new Date());
     return fs
         .readFileSync(p, "utf-8")
         .split(/\r?\n/)
         .map((s) => Date.parse(s.trim()))
-        .filter((t) => !Number.isNaN(t) && t >= midnight).length;
+        .filter((t) => !Number.isNaN(t) && t >= windowStart).length;
 }
 
-// Calendar-day cap: the limit resets at local 00:00, NOT 24h after each action.
-// Returns 0 if another action is allowed today, else the time until the next
-// local midnight (plus a 1-min buffer) so the caller sleeps exactly until reset.
+// Calendar-day cap: the limit resets at the local DAILY_RESET_HOUR, NOT 24h
+// after each action. Returns 0 if another action is allowed now, else the time
+// until the next reset hour (plus a 1-min buffer) so the caller sleeps exactly
+// until reset.
 function msUntilDailyCapResets(fileName: string, cap: number): number {
     if (!(cap > 0)) return 0;
     if (actionsToday(fileName) < cap) return 0;
     const n = new Date();
-    const nextMidnight = new Date(
-        n.getFullYear(),
-        n.getMonth(),
-        n.getDate() + 1,
-        0,
-        0,
-        0,
-        0
-    ).getTime();
-    return nextMidnight - n.getTime() + 60 * 1000;
+    const nextReset = new Date(capWindowStart(n));
+    nextReset.setDate(nextReset.getDate() + 1);
+    return nextReset.getTime() - n.getTime() + 60 * 1000;
 }
 
 // One genuine long sleep (never a busy loop): drop the heavy Instagram page to
@@ -1076,7 +1086,7 @@ export async function unfollow(page: Page) {
             await longSleep(
                 page,
                 waitMs,
-                `Daily cap of ${MAX_PER_DAY} effective unfollows reached today; resuming at 00:00.`
+                `Daily cap of ${MAX_PER_DAY} effective unfollows reached; resuming at ${RESET_LABEL}.`
             );
         }
 
@@ -1289,7 +1299,7 @@ export async function followBack(page: Page) {
             await longSleep(
                 page,
                 waitMs,
-                `Daily cap of ${MAX_PER_DAY} effective follows reached today; resuming at 00:00.`
+                `Daily cap of ${MAX_PER_DAY} effective follows reached; resuming at ${RESET_LABEL}.`
             );
         }
 

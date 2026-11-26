@@ -7,6 +7,16 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const MAX_PER_DAY = Number(process.env.MAX_PER_DAY);
 export const MAX_PER_HOUR = Number(process.env.MAX_PER_HOUR);
 
+// The daily cap resets at this local hour (0-23). Default 0 = local midnight.
+// Set DAILY_RESET_HOUR in .env to move the "day" boundary - e.g. 14 makes the
+// window run 14:00 -> 14:00, so you can hibernate the PC overnight without the
+// cap resetting while the program is asleep. Anything out of range falls back
+// to 0.
+export const DAILY_RESET_HOUR = (() => {
+    const h = Number(process.env.DAILY_RESET_HOUR);
+    return Number.isInteger(h) && h >= 0 && h <= 23 ? h : 0;
+})();
+
 // ---------------------------------------------------------------------------
 //  Interaction timing
 //
