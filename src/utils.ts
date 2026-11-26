@@ -45,12 +45,50 @@ function writeUserSet(fileName: string, set: Set<string>): void {
     fs.writeFileSync(p, set.size ? [...set].join("\n") + "\n" : "", "utf-8");
 }
 
-// Adds (present=true) or removes (present=false) a username from a decision file.
-function setUserInList(fileName: string, username: string, present: boolean) {
-    const set = readUserSet(fileName);
-    if (present) set.add(username);
-    else set.delete(username);
-    writeUserSet(fileName, set);
+// --- Decision files (keep / skip) -----------------------------------------
+// A decision file records the accounts you chose to keep following (or to skip
+// following back), one per line, each with the date you last made that choice:
+//     username<TAB>2026-11-25T18:45:33.000Z
+// The timestamp lets the keep review show the stalest decisions first. Legacy
+// lines that are just a username (no tab) are read with an UNKNOWN date, which
+// sorts as the oldest - so pre-existing keeps get reviewed before dated ones.
+
+// Reads a decision file as username -> ISO date ("" when unknown).
+function readDecisions(fileName: string): Map<string, string> {
+    const p = path.resolve("data", fileName);
+    const map = new Map<string, string>();
+    if (!fs.existsSync(p)) return map;
+    for (const line of fs.readFileSync(p, "utf-8").split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const tab = trimmed.indexOf("\t");
+        if (tab === -1) map.set(trimmed, "");
+        else map.set(trimmed.slice(0, tab), trimmed.slice(tab + 1).trim());
+    }
+    return map;
+}
+
+// Writes a decision map back, keeping the "username<TAB>date" shape (a username
+// with an unknown date is written bare, so the format stays human-readable).
+function writeDecisions(fileName: string, map: Map<string, string>): void {
+    const p = path.resolve("data", fileName);
+    fs.mkdirSync("data", { recursive: true });
+    const lines = [...map.entries()].map(([u, ts]) => (ts ? `${u}\t${ts}` : u));
+    fs.writeFileSync(p, lines.length ? lines.join("\n") + "\n" : "", "utf-8");
+}
+
+// Adds (present=true) or removes (present=false) a decision. Adding stamps the
+// current date as the "last reviewed" time (or `when`, when migrating).
+function setDecision(
+    fileName: string,
+    username: string,
+    present: boolean,
+    when?: string
+): void {
+    const map = readDecisions(fileName);
+    if (present) map.set(username, when ?? new Date().toISOString());
+    else map.delete(username);
+    writeDecisions(fileName, map);
 }
 
 // --- Review progress (resume support) -------------------------------------
@@ -410,8 +448,10 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
     const prev = readCsvUsernames(csvPath);
 
     // Seed/merge the decision file from any existing "false" rows so previous
-    // decisions (including ones made before this file existed) survive.
-    const decided = readUserSet(spec.decisionFile);
+    // decisions (including ones made before this file existed) survive. Existing
+    // decisions keep their recorded date; ones recovered only from the CSV get an
+    // UNKNOWN date ("") so they're treated as oldest and reviewed first.
+    const decided = readDecisions(spec.decisionFile);
     if (fs.existsSync(csvPath)) {
         for (const line of fs
             .readFileSync(csvPath, "utf-8")
@@ -420,7 +460,7 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
             .slice(1)) {
             const cols = line.split(";");
             const isFalse = (cols[0]?.trim().toLowerCase() ?? "") !== "true";
-            if (cols[1] && isFalse) decided.add(cols[1]);
+            if (cols[1] && isFalse && !decided.has(cols[1])) decided.set(cols[1], "");
         }
     }
 
@@ -431,7 +471,7 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
     // the user still follows. Guarded against an empty snapshot.
     const prunedDecisions: string[] = [];
     if (prune && following.size > 0 && followers.size > 0) {
-        for (const u of [...decided]) {
+        for (const u of [...decided.keys()]) {
             if (spec.isResolved(u, following, followers)) {
                 decided.delete(u);
                 prunedDecisions.push(u);
@@ -441,7 +481,7 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
     // Never silently lose a decision: back up whatever we're about to drop so a
     // wrong prune is always recoverable from data/backups/.
     logRemovedDecisions(spec.decisionFile, prunedDecisions);
-    writeUserSet(spec.decisionFile, decided);
+    writeDecisions(spec.decisionFile, decided);
 
     // Rebuild the CSV fresh: false if the user is in the decision file, else true.
     const rows = candidates.map(
@@ -1322,13 +1362,21 @@ export async function followBack(page: Page) {
 //   "all"      -> every row
 export type ReviewScope = "marked" | "unmarked" | "all";
 
-// Usernames from the CSV matching the requested scope.
-function getUsersByScope(csvPath: string, scope: ReviewScope): string[] {
+// Usernames from the CSV matching the requested scope. For the "unmarked" scope
+// (the accounts you chose to keep / skip) the list is ordered oldest-reviewed
+// first, using the dates in `decisionFile`, so re-reviewing starts with the
+// decisions you haven't looked at in the longest - an unknown date counts as the
+// oldest. "marked" and "all" keep the CSV's own order.
+function getUsersByScope(
+    csvPath: string,
+    scope: ReviewScope,
+    decisionFile?: string
+): string[] {
     const lines = fs
         .readFileSync(csvPath, "utf-8")
         .split(/\r?\n/)
         .filter(Boolean);
-    return lines
+    const users = lines
         .slice(1)
         .map((l) => l.split(";"))
         .filter((c) => {
@@ -1339,6 +1387,20 @@ function getUsersByScope(csvPath: string, scope: ReviewScope): string[] {
             return true; // "all"
         })
         .map((c) => c[1] as string);
+
+    if (scope === "unmarked" && decisionFile) {
+        const dates = readDecisions(decisionFile); // username -> ISO date ("" unknown)
+        // ISO-8601 strings sort chronologically as plain text, and "" sorts before
+        // any real date, so empty (unknown) dates come first (oldest). Ties broken
+        // by username for a stable, repeatable order.
+        users.sort((a, b) => {
+            const da = dates.get(a) ?? "";
+            const db = dates.get(b) ?? "";
+            if (da !== db) return da < db ? -1 : 1;
+            return a.localeCompare(b);
+        });
+    }
+    return users;
 }
 
 // Changes a user's "marcado" flag in the CSV (true = will be acted on).
@@ -1364,7 +1426,9 @@ function updateMarcado(
         });
         fs.writeFileSync(csvPath, [header, ...data].join("\n") + "\n", "utf-8");
     }
-    setUserInList(decisionFile, username, !mark);
+    // mark=false means keep/skip: record it (stamping today as the last-reviewed
+    // date). mark=true means act on it: drop the decision.
+    setDecision(decisionFile, username, !mark);
 }
 
 // UI/behaviour differences between the two review flows.
@@ -1393,7 +1457,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
         return;
     }
 
-    const users = getUsersByScope(csvPath, scope);
+    const users = getUsersByScope(csvPath, scope, ui.decisionFile);
     if (users.length === 0) {
         logger.info(ui.emptyMsg);
         return;
@@ -1404,9 +1468,15 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     // you already went through. The checkpoint is resolved against the FULL CSV
     // order (not the filtered list), so it still works even when your last
     // action before closing flipped that account out of the current filter.
+    //
+    // This positional resume assumes the review order matches the CSV order, so
+    // it's skipped for the "unmarked" (keep/skip) scope, which is instead ordered
+    // oldest-reviewed-first. There it isn't needed: a reviewed decision gets
+    // today's date and sorts to the end, so a fresh run naturally continues with
+    // the still-stale ones at the top.
     const progressFile = scopedProgressFile(ui.progressFile, scope);
     let startIndex = 0;
-    const last = readProgress(progressFile);
+    const last = scope === "unmarked" ? null : readProgress(progressFile);
     if (last) {
         const allUsers = fs
             .readFileSync(csvPath, "utf-8")
