@@ -1521,21 +1521,30 @@ function markMany(
     if (reviewedFile) stampReviewedMany(reviewedFile, usernames);
 }
 
-// UI/behaviour differences between the two review flows.
+// One choice offered in a review (a button in the floating bar). `key` is the
+// id sent back over the bridge; a bulk "apply to all" uses "all:<key>".
+interface ReviewAction {
+    key: string; // bridge id, e.g. "yes"/"no" or "leave"/"unfollow"/"cut"
+    label: string; // button text
+    color: string; // button background
+    log: string; // log verb when this choice is made
+}
+
+// UI/behaviour differences between the review flows. Generalised to N actions:
+// the unfollow/follow flows pass two (act / leave); mutuals passes three. How a
+// choice is persisted is up to each flow via `apply`/`applyMany`, so reviewList
+// stays agnostic to whether it writes a marcado flag or a 3-state column.
 interface ReviewUI {
     csvFile: string; // CSV under data/
-    decisionFile: string; // file of "false" decisions (keep/skip)
     reviewedFile: string; // ledger of every reviewed account (unreviewed scope)
     progressFile: string; // file remembering the last-decided username (resume)
     missingMsg: string; // shown when the CSV doesn't exist
     emptyMsg: string; // shown when nothing is marked
     heading: string; // log line + modal label
-    primaryLabel: string; // "yes" button text (marks true)
-    secondaryLabel: string; // "no" button text (marks false)
-    primaryColor: string; // "yes" button color
-    secondaryColor: string; // "no" button color
-    logYes: string; // log when marking true
-    logNo: string; // log when marking false
+    decisionFile?: string; // keep/skip file (only used to order the "unmarked" scope)
+    actions: ReviewAction[]; // the choices (2 for unfollow/follow, 3 for mutuals)
+    apply: (username: string, key: string) => void; // persist ONE decision
+    applyMany: (usernames: string[], key: string) => void; // persist a bulk decision
 }
 
 // Tinder-style review shared by the unfollow and follow flows. "yes" marks the
@@ -1615,10 +1624,11 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     );
 
     const barArgBase = {
-        primaryLabel: ui.primaryLabel,
-        secondaryLabel: ui.secondaryLabel,
-        primaryColor: ui.primaryColor,
-        secondaryColor: ui.secondaryColor,
+        actions: ui.actions.map((a) => ({
+            key: a.key,
+            label: a.label,
+            color: a.color,
+        })),
     };
 
     await new InstagramPage(page).ensureSession();
@@ -1672,20 +1682,31 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
                     await finishReview();
                     return;
                 }
-                const mark = action === "yes";
-                updateMarcado(
-                    csvPath,
-                    username,
-                    mark,
-                    ui.decisionFile,
-                    ui.reviewedFile
-                );
+
+                // Bulk: "all:<key>" applies that choice to EVERY account still
+                // ahead in this queue (cursor..end), then ends the review.
+                if (action.startsWith("all:")) {
+                    const key = action.slice(4);
+                    const remaining = users.slice(cursor);
+                    ui.applyMany(remaining, key);
+                    const act = ui.actions.find((a) => a.key === key);
+                    logger.info(
+                        `${act ? act.log : key} (all remaining): ${
+                            remaining.length
+                        } account(s).`
+                    );
+                    clearProgress(progressFile);
+                    await finishReview();
+                    return;
+                }
+
+                const act = ui.actions.find((a) => a.key === action);
+                if (!act) return; // unknown action: ignore rather than guess
+                ui.apply(username, action);
                 // Remember how far we got so a mid-review close can resume here.
                 writeProgress(progressFile, username);
                 logger.info(
-                    `${mark ? ui.logYes : ui.logNo}: ${username} (${
-                        cursor + 1
-                    }/${users.length})`
+                    `${act.log}: ${username} (${cursor + 1}/${users.length})`
                 );
 
                 const prev = pagesByIndex.get(cursor);
@@ -1737,6 +1758,7 @@ export async function reviewUnfollowers(
     page: Page,
     scope: ReviewScope = "marked"
 ) {
+    const csvPath = path.resolve("data", "unfollowers.csv");
     await reviewList(
         page,
         {
@@ -1748,12 +1770,14 @@ export async function reviewUnfollowers(
                 'You don\'t have a "to unfollow" list yet. Build it from "Update my lists" first.',
             emptyMsg: "No accounts to review for this choice.",
             heading: "Unfollow / Keep",
-            primaryLabel: "Unfollow",
-            secondaryLabel: "Keep",
-            primaryColor: "#e0245e",
-            secondaryColor: "#17bf63",
-            logYes: "Unfollow",
-            logNo: "Keep (whitelist)",
+            actions: [
+                { key: "yes", label: "Unfollow", color: "#e0245e", log: "Unfollow" },
+                { key: "no", label: "Keep", color: "#17bf63", log: "Keep (whitelist)" },
+            ],
+            apply: (u, key) =>
+                updateMarcado(csvPath, u, key === "yes", KEEP_FILE, REVIEWED_UNFOLLOW_FILE),
+            applyMany: (us, key) =>
+                markMany(csvPath, us, key === "yes", KEEP_FILE, REVIEWED_UNFOLLOW_FILE),
         },
         scope
     );
@@ -1765,6 +1789,7 @@ export async function reviewToFollow(
     page: Page,
     scope: ReviewScope = "marked"
 ) {
+    const csvPath = path.resolve("data", "to_follow.csv");
     await reviewList(
         page,
         {
@@ -1776,34 +1801,36 @@ export async function reviewToFollow(
                 'You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.',
             emptyMsg: "No accounts to review for this choice.",
             heading: "Follow / Skip",
-            primaryLabel: "Follow",
-            secondaryLabel: "Skip",
-            primaryColor: "#17bf63",
-            secondaryColor: "#8899a6",
-            logYes: "Follow",
-            logNo: "Skip",
+            actions: [
+                { key: "yes", label: "Follow", color: "#17bf63", log: "Follow" },
+                { key: "no", label: "Skip", color: "#8899a6", log: "Skip" },
+            ],
+            apply: (u, key) =>
+                updateMarcado(csvPath, u, key === "yes", SKIP_FILE, REVIEWED_FOLLOW_FILE),
+            applyMany: (us, key) =>
+                markMany(csvPath, us, key === "yes", SKIP_FILE, REVIEWED_FOLLOW_FILE),
         },
         scope
     );
 }
 
-// Code that runs INSIDE each tab: adds a floating bar with the primary /
-// secondary / Quit buttons on top of the real profile. It does not cover the
-// content: you can scroll the grid and open photos, reels and stories normally.
-// Only the bar captures clicks (pointer-events). "yes" = primary (mark true),
-// "no" = secondary (mark false).
+// Code that runs INSIDE each tab: adds a floating bar on top of the real
+// profile with one button per choice, a matching "All: <choice>" bulk button
+// per choice, and Quit. It does not cover the content: you can scroll the grid
+// and open photos, reels and stories normally - only the bar captures clicks.
+// Per-account buttons send their action key; a bulk button first swaps the bar
+// to an inline Confirm/Cancel (so "apply to all" is never a single mis-click)
+// and, on Confirm, sends "all:<key>".
 function injectBar(arg: {
     username: string;
     index: number;
     total: number;
-    primaryLabel: string;
-    secondaryLabel: string;
-    primaryColor: string;
-    secondaryColor: string;
+    actions: { key: string; label: string; color: string }[];
 }) {
     const w = window as any;
     const username = arg.username;
     if (document.getElementById("__ig_review_bar")) return;
+    const remaining = arg.total - arg.index; // this one + the ones still ahead
 
     const bar = document.createElement("div");
     bar.id = "__ig_review_bar";
@@ -1822,30 +1849,12 @@ function injectBar(arg: {
             "font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif",
         ].join(";")
     );
-    bar.innerHTML =
-        '<div style="pointer-events:auto;display:flex;align-items:center;gap:10px;background:rgba(10,10,15,.92);border:1px solid #2a2a35;border-radius:16px;padding:10px 14px;box-shadow:0 10px 40px rgba(0,0,0,.55)">' +
-        // Fixed-width counter and NO username here: the profile page itself
-        // shows whose account it is, and leaving the variable-width @handle out
-        // keeps the bar a constant width. Since the bar is centered, that means
-        // the buttons always sit in the exact same spot - so you can click (or
-        // use the arrow keys) fast without the target moving under you.
-        '<span style="color:#aaa;font-size:13px;width:70px;text-align:center;display:inline-block">' +
-        (arg.index + 1) +
-        " / " +
-        arg.total +
-        "</span>" +
-        '<button id="__ig_yes" style="border:none;border-radius:12px;background:' +
-        arg.primaryColor +
-        ';color:#fff;font-size:14px;font-weight:700;padding:10px 14px;cursor:pointer">' +
-        arg.primaryLabel +
-        "</button>" +
-        '<button id="__ig_no" style="border:none;border-radius:12px;background:' +
-        arg.secondaryColor +
-        ';color:#fff;font-size:14px;font-weight:700;padding:10px 14px;cursor:pointer">' +
-        arg.secondaryLabel +
-        "</button>" +
-        '<button id="__ig_quit" style="border:1px solid #333;border-radius:12px;background:#1b1b22;color:#aaa;font-size:13px;padding:10px 12px;cursor:pointer">Quit</button>' +
-        "</div>";
+    const panel = document.createElement("div");
+    panel.setAttribute(
+        "style",
+        "pointer-events:auto;display:flex;align-items:center;gap:8px;background:rgba(10,10,15,.92);border:1px solid #2a2a35;border-radius:16px;padding:10px 14px;box-shadow:0 10px 40px rgba(0,0,0,.55)"
+    );
+    bar.appendChild(panel);
     document.body.appendChild(bar);
 
     const call = (action: string) => {
@@ -1853,18 +1862,95 @@ function injectBar(arg: {
             w.__igReview(action, username);
         } catch (e) {}
     };
-    (bar.querySelector("#__ig_yes") as HTMLElement).addEventListener(
-        "click",
-        () => call("yes")
-    );
-    (bar.querySelector("#__ig_no") as HTMLElement).addEventListener(
-        "click",
-        () => call("no")
-    );
-    (bar.querySelector("#__ig_quit") as HTMLElement).addEventListener(
-        "click",
-        () => call("quit")
-    );
+
+    const solidBtn = (label: string, bg: string): HTMLButtonElement => {
+        const b = document.createElement("button");
+        b.textContent = label;
+        b.setAttribute(
+            "style",
+            "border:none;border-radius:12px;background:" +
+                bg +
+                ";color:#fff;font-size:14px;font-weight:700;padding:10px 14px;cursor:pointer;white-space:nowrap"
+        );
+        return b;
+    };
+    const plainBtn = (label: string): HTMLButtonElement => {
+        const b = document.createElement("button");
+        b.textContent = label;
+        b.setAttribute(
+            "style",
+            "border:1px solid #333;border-radius:12px;background:#1b1b22;color:#aaa;font-size:13px;padding:10px 12px;cursor:pointer;white-space:nowrap"
+        );
+        return b;
+    };
+
+    function renderMain() {
+        panel.innerHTML = "";
+        // Fixed-width counter and NO username: the profile already shows whose
+        // account it is, and a constant width keeps the centered bar's buttons
+        // in the exact same spot every time, so fast clicks never miss.
+        const counter = document.createElement("span");
+        counter.setAttribute(
+            "style",
+            "color:#aaa;font-size:13px;width:70px;text-align:center;display:inline-block"
+        );
+        counter.textContent = arg.index + 1 + " / " + arg.total;
+        panel.appendChild(counter);
+
+        for (const a of arg.actions) {
+            const b = solidBtn(a.label, a.color);
+            b.addEventListener("click", () => call(a.key));
+            panel.appendChild(b);
+        }
+
+        const divider = document.createElement("span");
+        divider.setAttribute(
+            "style",
+            "width:1px;align-self:stretch;background:#2a2a35;margin:0 2px"
+        );
+        panel.appendChild(divider);
+
+        for (const a of arg.actions) {
+            const b = document.createElement("button");
+            b.textContent = "All: " + a.label;
+            b.setAttribute(
+                "style",
+                "border:1px solid " +
+                    a.color +
+                    ";border-radius:12px;background:transparent;color:" +
+                    a.color +
+                    ";font-size:12px;font-weight:700;padding:9px 11px;cursor:pointer;white-space:nowrap"
+            );
+            b.addEventListener("click", () => renderConfirm(a));
+            panel.appendChild(b);
+        }
+
+        const quit = plainBtn("Quit");
+        quit.addEventListener("click", () => call("quit"));
+        panel.appendChild(quit);
+    }
+
+    function renderConfirm(a: { key: string; label: string; color: string }) {
+        panel.innerHTML = "";
+        const msg = document.createElement("span");
+        msg.setAttribute(
+            "style",
+            "color:#fff;font-size:13px;white-space:nowrap"
+        );
+        msg.textContent =
+            'Apply "' + a.label + '" to all ' + remaining + " remaining?";
+        panel.appendChild(msg);
+
+        const ok = solidBtn("Confirm", a.color);
+        ok.addEventListener("click", () => call("all:" + a.key));
+        panel.appendChild(ok);
+
+        const cancel = plainBtn("Cancel");
+        cancel.addEventListener("click", renderMain);
+        panel.appendChild(cancel);
+    }
+
+    renderMain();
 
     if (!w.__igKeyBound) {
         w.__igKeyBound = true;
@@ -1872,16 +1958,22 @@ function injectBar(arg: {
             "keydown",
             (e: any) => {
                 if (!document.getElementById("__ig_review_bar")) return;
-                // ArrowLeft = primary (yes), ArrowRight = secondary (no).
-                if (e.key === "ArrowLeft") {
-                    e.preventDefault();
-                    call("yes");
-                } else if (e.key === "ArrowRight") {
-                    e.preventDefault();
-                    call("no");
-                } else if (e.key === "Escape") {
+                if (e.key === "Escape") {
                     e.preventDefault();
                     call("quit");
+                    return;
+                }
+                // Number keys 1..N pick the Nth choice; arrows map to the first
+                // two (back-compat with the old left/right). Bulk stays click-
+                // only, since it needs the Confirm step.
+                let idx = -1;
+                if (e.key === "ArrowLeft") idx = 0;
+                else if (e.key === "ArrowRight") idx = 1;
+                else if (/^[1-9]$/.test(e.key)) idx = parseInt(e.key, 10) - 1;
+                const a = arg.actions[idx];
+                if (a) {
+                    e.preventDefault();
+                    call(a.key);
                 }
             },
             true
