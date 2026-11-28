@@ -16,8 +16,15 @@ import {
     getToFollow,
     reviewToFollow,
     followBack,
+    getRemoveFollowerCandidates,
+    reviewRemoveFollowers,
+    runRemoveFollowers,
+    getMutuals,
+    reviewMutuals,
+    runMutuals,
     recoverBackups,
     type ReviewScope,
+    type RemoveGroup,
 } from "./utils.ts";
 
 const userName = process.env.IG_USERNAME;
@@ -74,10 +81,16 @@ type Action =
     | { kind: "getFollowing" }
     | { kind: "rebuildUnfollowers" }
     | { kind: "rebuildToFollow" }
+    | { kind: "rebuildRemove" }
+    | { kind: "rebuildMutuals" }
     | { kind: "reviewUnfollow"; scope: ReviewScope }
     | { kind: "runUnfollow" }
     | { kind: "reviewFollow"; scope: ReviewScope }
     | { kind: "runFollow" }
+    | { kind: "reviewRemove"; group: RemoveGroup; scope: ReviewScope }
+    | { kind: "runRemove" }
+    | { kind: "reviewMutuals"; scope: ReviewScope }
+    | { kind: "runMutuals" }
     | { kind: "exit" };
 
 function title(text: string): void {
@@ -96,30 +109,36 @@ async function choose(prompt: string, valid: string[]): Promise<string> {
     }
 }
 
-// Top level: the three jobs. Returns a concrete Action to run, or exit.
+// Top level: grouped by WHO, so the growing set of jobs stays easy to scan.
+// Returns a concrete Action to run, or exit.
 async function mainMenu(): Promise<Action> {
     while (true) {
         title("Instagram tool - what do you want to do?");
         console.log(`
   1) Update my lists
-     Scan Instagram and rebuild who doesn't follow you back and who you
-     don't follow back. Do this first, and whenever you want fresh data.
+     Scan Instagram and rebuild every list below. Do this first, and
+     whenever you want fresh data.
 
-  2) Unfollow people who don't follow me back
-     Look through them and/or actually unfollow the ones you picked.
+  2) People I follow
+     Unfollow the ones who don't follow me back.
 
-  3) Follow back people who follow me
-     Look through them and/or actually follow the ones you picked.
+  3) People who follow me
+     Follow them back, or remove them so they stop following me.
+
+  4) Mutuals (we follow each other)
+     Unfollow them, or cut the tie both ways.
 
   0) Exit`);
-        const c = await choose("Choose (0-3):", ["0", "1", "2", "3"]);
+        const c = await choose("Choose (0-4):", ["0", "1", "2", "3", "4"]);
         if (c === "0") return { kind: "exit" };
         const action =
             c === "1"
                 ? await updateMenu()
                 : c === "2"
                 ? await unfollowMenu()
-                : await followMenu();
+                : c === "3"
+                ? await followersMenu()
+                : await mutualsMenu();
         if (action) return action; // null = the sub-menu was left with "back"
     }
 }
@@ -155,14 +174,26 @@ async function updateAdvancedMenu(): Promise<Action | null> {
   2) Update who I follow
   3) Rebuild my "to unfollow" list from the data I already have
   4) Rebuild my "to follow back" list from the data I already have
+  5) Rebuild my followers list (for "remove as follower")
+  6) Rebuild my mutuals list
 
   b) Back`);
-        const c = await choose("Choose (1-4, b):", ["1", "2", "3", "4", "b"]);
+        const c = await choose("Choose (1-6, b):", [
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "b",
+        ]);
         if (c === "b") return null;
         if (c === "1") return { kind: "getFollowers" };
         if (c === "2") return { kind: "getFollowing" };
         if (c === "3") return { kind: "rebuildUnfollowers" };
-        return { kind: "rebuildToFollow" };
+        if (c === "4") return { kind: "rebuildToFollow" };
+        if (c === "5") return { kind: "rebuildRemove" };
+        return { kind: "rebuildMutuals" };
     }
 }
 
@@ -188,7 +219,27 @@ async function unfollowMenu(): Promise<Action | null> {
     }
 }
 
-// Job 3: follow back people who follow you.
+// Job 3: people who follow me - two things I can do with them.
+async function followersMenu(): Promise<Action | null> {
+    while (true) {
+        title("People who follow me");
+        console.log(`
+  1) Follow them back
+     Review who follows me that I don't follow, and follow the ones I pick.
+
+  2) Remove them as my follower
+     Make an account stop following me (Instagram's native "Remove
+     follower" - it does NOT block them and does NOT change who I follow).
+
+  b) Back`);
+        const c = await choose("Choose (1-2, b):", ["1", "2", "b"]);
+        if (c === "b") return null;
+        const action = c === "1" ? await followMenu() : await removeMenu();
+        if (action) return action;
+    }
+}
+
+// Job 3 -> 1: follow back people who follow you.
 async function followMenu(): Promise<Action | null> {
     while (true) {
         title("Follow back people who follow me");
@@ -210,11 +261,97 @@ async function followMenu(): Promise<Action | null> {
     }
 }
 
-// Shared by both reviews: which accounts to go through. Returns the scope, or
-// null if the user chose "back".
-async function scopeMenu(kind: "unfollow" | "follow"): Promise<ReviewScope | null> {
-    const act = kind === "unfollow" ? "unfollow" : "follow";
-    const other = kind === "unfollow" ? "keep" : "skip";
+// Job 3 -> 2: remove people as my follower.
+async function removeMenu(): Promise<Action | null> {
+    while (true) {
+        title("Remove people as my follower");
+        console.log(`
+  1) Review them one by one
+     Open each profile and decide: remove it as a follower, or keep it.
+     Nothing is removed here - you're just choosing.
+
+  2) Run the removal now
+     Actually removes everyone currently marked "remove" (paced to stay
+     under Instagram's limits).
+
+  b) Back`);
+        const c = await choose("Choose (1-2, b):", ["1", "2", "b"]);
+        if (c === "b") return null;
+        if (c === "2") return { kind: "runRemove" };
+        const group = await groupMenu();
+        if (!group) continue;
+        const scope = await scopeMenu("remove");
+        if (scope) return { kind: "reviewRemove", group, scope };
+    }
+}
+
+// Job 4: mutuals (accounts you both follow).
+async function mutualsMenu(): Promise<Action | null> {
+    while (true) {
+        title("Mutuals (we follow each other)");
+        console.log(`
+  1) Review them one by one
+     Open each profile and decide: leave it, unfollow it (they still
+     follow me), or cut both ways (unfollow + remove as follower).
+     Nothing happens here - you're just choosing.
+
+  2) Run my choices now
+     Actually applies what I picked (paced to stay under Instagram's
+     limits).
+
+  b) Back`);
+        const c = await choose("Choose (1-2, b):", ["1", "2", "b"]);
+        if (c === "b") return null;
+        if (c === "2") return { kind: "runMutuals" };
+        const scope = await mutualScopeMenu();
+        if (scope) return { kind: "reviewMutuals", scope };
+    }
+}
+
+// Which group of followers to walk through in the remove review. Returns null
+// if the user chose "back".
+async function groupMenu(): Promise<RemoveGroup | null> {
+    while (true) {
+        title("Which followers should I show you?");
+        console.log(`
+  1) All my followers
+  2) Only "fans"            (followers I don't follow back)
+  3) Only my skip list      (ones I marked "skip" when following back)
+
+  b) Back`);
+        const c = await choose("Choose (1-3, b):", ["1", "2", "3", "b"]);
+        if (c === "1") return "all";
+        if (c === "2") return "fans";
+        if (c === "3") return "skip";
+        return null; // "b"
+    }
+}
+
+// The mutuals review has no "pending/kept" axis (it's 3-state), so its scope is
+// just resume-or-everyone.
+async function mutualScopeMenu(): Promise<ReviewScope | null> {
+    while (true) {
+        title("Which mutuals should I show you?");
+        console.log(`
+  1) Only the ones I haven't reviewed yet   (stop & resume later on the rest)
+  2) All of them
+
+  b) Back`);
+        const c = await choose("Choose (1-2, b):", ["1", "2", "b"]);
+        if (c === "1") return "unreviewed";
+        if (c === "2") return "all";
+        return null; // "b"
+    }
+}
+
+// Shared by the unfollow / follow / remove reviews: which accounts to go
+// through. Returns the scope, or null if the user chose "back".
+async function scopeMenu(
+    kind: "unfollow" | "follow" | "remove"
+): Promise<ReviewScope | null> {
+    const act =
+        kind === "unfollow" ? "unfollow" : kind === "follow" ? "follow" : "remove";
+    const other = kind === "follow" ? "skip" : "keep";
     while (true) {
         title("Which accounts should I show you?");
         console.log(`
@@ -238,6 +375,8 @@ function needsBrowser(action: Action): boolean {
     return (
         action.kind !== "rebuildUnfollowers" &&
         action.kind !== "rebuildToFollow" &&
+        action.kind !== "rebuildRemove" &&
+        action.kind !== "rebuildMutuals" &&
         action.kind !== "exit"
     );
 }
@@ -259,6 +398,12 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
         case "rebuildToFollow":
             await getToFollow();
             return;
+        case "rebuildRemove":
+            await getRemoveFollowerCandidates();
+            return;
+        case "rebuildMutuals":
+            await getMutuals();
+            return;
         case "reviewUnfollow":
             return reviewUnfollowers(page as Page, action.scope);
         case "runUnfollow":
@@ -267,6 +412,14 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
             return reviewToFollow(page as Page, action.scope);
         case "runFollow":
             return followBack(page as Page);
+        case "reviewRemove":
+            return reviewRemoveFollowers(page as Page, action.group, action.scope);
+        case "runRemove":
+            return runRemoveFollowers(page as Page);
+        case "reviewMutuals":
+            return reviewMutuals(page as Page, action.scope);
+        case "runMutuals":
+            return runMutuals(page as Page);
     }
 }
 
