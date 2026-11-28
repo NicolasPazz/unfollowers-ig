@@ -220,13 +220,15 @@ async function scopeMenu(kind: "unfollow" | "follow"): Promise<ReviewScope | nul
         console.log(`
   1) Only the ones currently set to ${act}   (the pending ones - the usual pick)
   2) Only the ones I chose to ${other}            (to change my mind about them)
-  3) All of them
+  3) Only the ones I haven't reviewed yet     (stop & resume later on the rest)
+  4) All of them
 
   b) Back`);
-        const c = await choose("Choose (1-3, b):", ["1", "2", "3", "b"]);
+        const c = await choose("Choose (1-4, b):", ["1", "2", "3", "4", "b"]);
         if (c === "1") return "marked";
         if (c === "2") return "unmarked";
-        if (c === "3") return "all";
+        if (c === "3") return "unreviewed";
+        if (c === "4") return "all";
         return null; // "b"
     }
 }

@@ -21,6 +21,15 @@ const SKIP_FILE = "skip_follow.txt";
 const PROGRESS_UNFOLLOW_FILE = "review_progress_unfollow.txt";
 const PROGRESS_FOLLOW_FILE = "review_progress_follow.txt";
 
+// Reviewed ledgers: every account you make a decision about during a review
+// (whether you chose to act on it or to leave it) is recorded here with the
+// date, one ledger per flow. This is what powers the "only the ones I haven't
+// reviewed yet" scope - a decision can't be inferred from the CSV, because a
+// fresh candidate defaults to marcado=true (pending) WITHOUT having been looked
+// at, so true/false alone can't tell "reviewed -> act" from "new, untouched".
+const REVIEWED_UNFOLLOW_FILE = "reviewed_unfollow.txt";
+const REVIEWED_FOLLOW_FILE = "reviewed_follow.txt";
+
 // ---------------------------------------------------------------------------
 //  Scraping: followers / following / unfollowers
 // ---------------------------------------------------------------------------
@@ -117,6 +126,27 @@ function clearProgress(fileName: string): void {
 // you chose to keep". e.g. review_progress_unfollow.txt -> *_unfollow_marked.txt
 function scopedProgressFile(base: string, scope: ReviewScope): string {
     return base.replace(/\.txt$/, `_${scope}.txt`);
+}
+
+// --- Reviewed ledger (powers the "only not-yet-reviewed" scope) ------------
+// Records that you made a decision about `username` now. Reuses the decision-
+// file shape (username<TAB>date), so the same readers/writers apply.
+function stampReviewed(fileName: string, username: string): void {
+    setDecision(fileName, username, true);
+}
+
+// Stamps many usernames reviewed in one write (used by the bulk actions).
+function stampReviewedMany(fileName: string, usernames: string[]): void {
+    if (usernames.length === 0) return;
+    const map = readDecisions(fileName);
+    const now = new Date().toISOString();
+    for (const u of usernames) map.set(u, now);
+    writeDecisions(fileName, map);
+}
+
+// True for an account that has NO decision recorded in the ledger yet.
+function isUnreviewed(reviewedFile: string, username: string): boolean {
+    return !readDecisions(reviewedFile).has(username);
 }
 
 // ---------------------------------------------------------------------------
@@ -1367,10 +1397,12 @@ export async function followBack(page: Page) {
 // ===========================================================================
 
 // Which rows of a review CSV to go through.
-//   "marked"   -> only rows with marcado = true
-//   "unmarked" -> only rows with marcado = false
-//   "all"      -> every row
-export type ReviewScope = "marked" | "unmarked" | "all";
+//   "marked"     -> only rows with marcado = true
+//   "unmarked"   -> only rows with marcado = false (the ones you chose to keep/skip)
+//   "all"        -> every row
+//   "unreviewed" -> only rows with NO decision in the reviewed ledger yet, so a
+//                   review can be stopped partway and resumed on just what's left
+export type ReviewScope = "marked" | "unmarked" | "all" | "unreviewed";
 
 // Usernames from the CSV matching the requested scope. For the "unmarked" scope
 // (the accounts you chose to keep / skip) the list is ordered oldest-reviewed
@@ -1380,8 +1412,16 @@ export type ReviewScope = "marked" | "unmarked" | "all";
 function getUsersByScope(
     csvPath: string,
     scope: ReviewScope,
-    decisionFile?: string
+    decisionFile?: string,
+    reviewedFile?: string
 ): string[] {
+    // For the "unreviewed" scope, the set of already-decided accounts comes from
+    // the ledger (read once here, not per row).
+    const reviewed =
+        scope === "unreviewed" && reviewedFile
+            ? readDecisions(reviewedFile)
+            : null;
+
     const lines = fs
         .readFileSync(csvPath, "utf-8")
         .split(/\r?\n/)
@@ -1394,6 +1434,7 @@ function getUsersByScope(
             const flag = (c[0]?.trim().toLowerCase() ?? "") === "true";
             if (scope === "marked") return flag;
             if (scope === "unmarked") return !flag;
+            if (scope === "unreviewed") return !(reviewed?.has(c[1]) ?? false);
             return true; // "all"
         })
         .map((c) => c[1] as string);
@@ -1421,7 +1462,8 @@ function updateMarcado(
     csvPath: string,
     username: string,
     mark: boolean,
-    decisionFile: string
+    decisionFile: string,
+    reviewedFile?: string
 ) {
     const lines = fs
         .readFileSync(csvPath, "utf-8")
@@ -1439,12 +1481,51 @@ function updateMarcado(
     // mark=false means keep/skip: record it (stamping today as the last-reviewed
     // date). mark=true means act on it: drop the decision.
     setDecision(decisionFile, username, !mark);
+    // Either way, you DID review this account, so record it in the ledger (this
+    // is what the "only not-yet-reviewed" scope filters on).
+    if (reviewedFile) stampReviewed(reviewedFile, username);
+}
+
+// Marks many accounts at once (used by the bulk "apply to all remaining"
+// actions): one CSV rewrite, one decision-file write, one ledger write - far
+// cheaper than calling updateMarcado in a loop.
+function markMany(
+    csvPath: string,
+    usernames: string[],
+    mark: boolean,
+    decisionFile: string,
+    reviewedFile?: string
+) {
+    if (usernames.length === 0) return;
+    const target = new Set(usernames);
+    const lines = fs
+        .readFileSync(csvPath, "utf-8")
+        .split(/\r?\n/)
+        .filter(Boolean);
+    if (lines.length !== 0) {
+        const header = lines[0];
+        const data = lines.slice(1).map((line) => {
+            const cols = line.split(";");
+            if (cols[1] && target.has(cols[1])) cols[0] = mark ? "true" : "false";
+            return cols.join(";");
+        });
+        fs.writeFileSync(csvPath, [header, ...data].join("\n") + "\n", "utf-8");
+    }
+    const decided = readDecisions(decisionFile);
+    const now = new Date().toISOString();
+    for (const u of usernames) {
+        if (mark) decided.delete(u);
+        else decided.set(u, now);
+    }
+    writeDecisions(decisionFile, decided);
+    if (reviewedFile) stampReviewedMany(reviewedFile, usernames);
 }
 
 // UI/behaviour differences between the two review flows.
 interface ReviewUI {
     csvFile: string; // CSV under data/
     decisionFile: string; // file of "false" decisions (keep/skip)
+    reviewedFile: string; // ledger of every reviewed account (unreviewed scope)
     progressFile: string; // file remembering the last-decided username (resume)
     missingMsg: string; // shown when the CSV doesn't exist
     emptyMsg: string; // shown when nothing is marked
@@ -1467,7 +1548,12 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
         return;
     }
 
-    const users = getUsersByScope(csvPath, scope, ui.decisionFile);
+    const users = getUsersByScope(
+        csvPath,
+        scope,
+        ui.decisionFile,
+        ui.reviewedFile
+    );
     if (users.length === 0) {
         logger.info(ui.emptyMsg);
         return;
@@ -1484,9 +1570,15 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     // oldest-reviewed-first. There it isn't needed: a reviewed decision gets
     // today's date and sorts to the end, so a fresh run naturally continues with
     // the still-stale ones at the top.
+    // Positional resume is for the CSV-ordered scopes only. "unmarked" is ordered
+    // stalest-first, and "unreviewed" already filters out everything you've
+    // decided (the ledger IS the resume) - so neither uses the checkpoint.
     const progressFile = scopedProgressFile(ui.progressFile, scope);
     let startIndex = 0;
-    const last = scope === "unmarked" ? null : readProgress(progressFile);
+    const last =
+        scope === "unmarked" || scope === "unreviewed"
+            ? null
+            : readProgress(progressFile);
     if (last) {
         const allUsers = fs
             .readFileSync(csvPath, "utf-8")
@@ -1581,7 +1673,13 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
                     return;
                 }
                 const mark = action === "yes";
-                updateMarcado(csvPath, username, mark, ui.decisionFile);
+                updateMarcado(
+                    csvPath,
+                    username,
+                    mark,
+                    ui.decisionFile,
+                    ui.reviewedFile
+                );
                 // Remember how far we got so a mid-review close can resume here.
                 writeProgress(progressFile, username);
                 logger.info(
@@ -1644,6 +1742,7 @@ export async function reviewUnfollowers(
         {
             csvFile: "unfollowers.csv",
             decisionFile: KEEP_FILE,
+            reviewedFile: REVIEWED_UNFOLLOW_FILE,
             progressFile: PROGRESS_UNFOLLOW_FILE,
             missingMsg:
                 'You don\'t have a "to unfollow" list yet. Build it from "Update my lists" first.',
@@ -1671,6 +1770,7 @@ export async function reviewToFollow(
         {
             csvFile: "to_follow.csv",
             decisionFile: SKIP_FILE,
+            reviewedFile: REVIEWED_FOLLOW_FILE,
             progressFile: PROGRESS_FOLLOW_FILE,
             missingMsg:
                 'You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.',
