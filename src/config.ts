@@ -17,6 +17,18 @@ export const DAILY_RESET_HOUR = (() => {
     return Number.isInteger(h) && h >= 0 && h <= 23 ? h : 0;
 })();
 
+// Optional: stop a bulk run when this username is reached. Empty or the literal
+// "NULL" (the .env.example placeholder) both mean "disabled".
+export const STOP_USERNAME = (() => {
+    const v = (process.env.STOP_USERNAME ?? "").trim();
+    return v && v.toUpperCase() !== "NULL" ? v : undefined;
+})();
+
+// Timezone for log timestamps (an IANA name, e.g. "America/Argentina/Buenos_Aires"
+// or "UTC"). Override with LOG_TZ in .env.
+export const LOG_TZ =
+    process.env.LOG_TZ || "America/Argentina/Buenos_Aires";
+
 // ---------------------------------------------------------------------------
 //  Interaction timing
 //
@@ -50,6 +62,9 @@ export const TIMING = {
     scrollStableRounds: 8, // consecutive no-change rounds that mean "done"
     scrollStallRounds: 20, // no-new-account rounds while still "loading"/not at bottom before we assume the list is wedged and move on
     scrollMaxRounds: 6000, // hard safety cap on scroll iterations
+
+    // Review
+    reviewPreloadAhead: 3, // profiles preloaded ahead (in background tabs)
 } as const;
 
 // ---------------------------------------------------------------------------

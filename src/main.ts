@@ -149,9 +149,9 @@ async function updateMenu(): Promise<Action | null> {
         title("Update my lists");
         console.log(`
   1) Full refresh  (recommended)
-     Updates everything: who follows you, who you follow, and both lists
-     (to-unfollow and to-follow-back). If it gets interrupted, your lists
-     are left exactly as they were.
+     Updates everything: who follows you, who you follow, and all the lists
+     (to-unfollow, to-follow-back, followers-to-remove and mutuals). If it
+     gets interrupted, your lists are left exactly as they were.
 
   2) Advanced - run one step at a time
      The individual pieces, if you know you only need one.

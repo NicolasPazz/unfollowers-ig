@@ -3,7 +3,13 @@ import fs from "fs";
 import path from "path";
 import { logger } from "./logger.ts";
 import { InstagramPage, RateLimitError } from "./pages/instagramPage.ts";
-import { MAX_PER_DAY, MAX_PER_HOUR, DAILY_RESET_HOUR } from "./config.ts";
+import {
+    MAX_PER_DAY,
+    MAX_PER_HOUR,
+    DAILY_RESET_HOUR,
+    STOP_USERNAME,
+    TIMING,
+} from "./config.ts";
 
 // Decision files: usernames you chose to NOT act on. They outlive the
 // regenerated CSVs, so your choices survive even when the candidate lists are
@@ -41,6 +47,18 @@ const PROGRESS_REMOVE_FILE = "review_progress_remove.txt";
 const REVIEWED_MUTUALS_FILE = "reviewed_mutuals.txt";
 const MUTUALS_DECISIONS_FILE = "mutuals_decisions.txt";
 const PROGRESS_MUTUALS_FILE = "review_progress_mutuals.txt";
+
+// Ground-truth scrape outputs and the derived candidate CSVs. Centralised here
+// (rather than as scattered string literals) so a rename only happens once and
+// the review flows, run flows and rebuilders can never drift to different names.
+const FOLLOWERS_FILE = "followers.txt"; // who follows me (scraped)
+const FOLLOWING_FILE = "following.txt"; // who I follow (scraped)
+const UNFOLLOWERS_CSV = "unfollowers.csv"; // following - followers (to unfollow)
+const TO_FOLLOW_CSV = "to_follow.csv"; // followers - following (to follow back)
+const REMOVE_CSV = "remove_followers.csv"; // all followers (to remove as follower)
+const MUTUALS_CSV = "mutuals.csv"; // following ∩ followers (3-state estado)
+const UNFOLLOWED_FILE = "unfollowed.txt"; // log of accounts a run unfollowed
+const FOLLOWED_FILE = "followed.txt"; // log of accounts a run followed
 
 // ---------------------------------------------------------------------------
 //  Scraping: followers / following / unfollowers
@@ -196,12 +214,12 @@ const LOCK_FILE = ".scan_in_progress.json"; // under data/backups while a scan r
 
 // Files that together make up a "good snapshot" worth protecting as a unit.
 const SNAPSHOT_FILES = [
-    "followers.txt",
-    "following.txt",
-    "unfollowers.csv",
-    "to_follow.csv",
-    "remove_followers.csv",
-    "mutuals.csv",
+    FOLLOWERS_FILE,
+    FOLLOWING_FILE,
+    UNFOLLOWERS_CSV,
+    TO_FOLLOW_CSV,
+    REMOVE_CSV,
+    MUTUALS_CSV,
     KEEP_FILE,
     SKIP_FILE,
     REMOVE_PICKS_FILE,
@@ -438,7 +456,7 @@ export async function getFollowing(
 ): Promise<ScrapePass> {
     const ig = new InstagramPage(page);
     const complete = await ig.openFollowingList(username);
-    const added = mergeUsernames("following.txt", await ig.extractListUsernames());
+    const added = mergeUsernames(FOLLOWING_FILE, await ig.extractListUsernames());
     return { added, complete };
 }
 
@@ -449,7 +467,7 @@ export async function getFollowers(
 ): Promise<ScrapePass> {
     const ig = new InstagramPage(page);
     const complete = await ig.openFollowersList(username);
-    const added = mergeUsernames("followers.txt", await ig.extractListUsernames());
+    const added = mergeUsernames(FOLLOWERS_FILE, await ig.extractListUsernames());
     return { added, complete };
 }
 
@@ -493,8 +511,8 @@ interface CandidateSpec {
 // account you still follow can look like "no longer a candidate" and get a
 // real decision wrongly removed. Prune only once the snapshot is complete.
 function regenerateCandidates(spec: CandidateSpec, prune = true): number {
-    const followingPath = path.resolve("data", "following.txt");
-    const followersPath = path.resolve("data", "followers.txt");
+    const followingPath = path.resolve("data", FOLLOWING_FILE);
+    const followersPath = path.resolve("data", FOLLOWERS_FILE);
     if (!fs.existsSync(followingPath) || !fs.existsSync(followersPath)) {
         logger.error(
             'I don\'t know who follows you / who you follow yet. Run "Update my lists" first.'
@@ -502,8 +520,8 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
         return 0;
     }
 
-    const following = readUserSet("following.txt");
-    const followers = readUserSet("followers.txt");
+    const following = readUserSet(FOLLOWING_FILE);
+    const followers = readUserSet(FOLLOWERS_FILE);
     const candidates = spec.compute(following, followers);
     const candidateSet = new Set(candidates);
 
@@ -584,7 +602,7 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
 export async function getUnfollowers(prune = true): Promise<number> {
     return regenerateCandidates(
         {
-            csvFile: "unfollowers.csv",
+            csvFile: UNFOLLOWERS_CSV,
             decisionFile: KEEP_FILE,
             listName: "to-unfollow",
             choiceName: "keep",
@@ -646,7 +664,7 @@ async function runFullScan(
     const cooldownMs = options.cooldownBetweenRoundsMs ?? 75000;
 
     // Fresh snapshot.
-    for (const f of ["followers.txt", "following.txt"]) {
+    for (const f of [FOLLOWERS_FILE, FOLLOWING_FILE]) {
         const p = path.resolve("data", f);
         if (fs.existsSync(p)) fs.writeFileSync(p, "", "utf-8");
     }
@@ -690,7 +708,7 @@ async function runFullScan(
                 const pass = await getFollowers(page, username);
                 fAdded = pass.added;
                 if (!pass.complete) roundIncomplete = true;
-                const size = readUserSet("followers.txt").size;
+                const size = readUserSet(FOLLOWERS_FILE).size;
                 if (categoryComplete(size, target.followers)) {
                     doneFollowers = true;
                     logger.info("Got all your followers.");
@@ -701,7 +719,7 @@ async function runFullScan(
                 const pass = await getFollowing(page, username);
                 gAdded = pass.added;
                 if (!pass.complete) roundIncomplete = true;
-                const size = readUserSet("following.txt").size;
+                const size = readUserSet(FOLLOWING_FILE).size;
                 if (categoryComplete(size, target.following)) {
                     doneFollowing = true;
                     logger.info("Got everyone you follow.");
@@ -798,8 +816,8 @@ async function runFullScan(
     // it when we stopped early (rate-limit): the rollback message already covers
     // it and the partial counts here would just be noise.
     if (!rateLimited) {
-        const savedFollowers = readUserSet("followers.txt").size;
-        const savedFollowing = readUserSet("following.txt").size;
+        const savedFollowers = readUserSet(FOLLOWERS_FILE).size;
+        const savedFollowing = readUserSet(FOLLOWING_FILE).size;
         const note = (label: string, saved: number, shown: number | null) => {
             if (shown != null && saved < shown) {
                 logger.warn(
@@ -883,7 +901,7 @@ export async function scrapeUntilStable(
 export async function getToFollow(prune = true): Promise<number> {
     return regenerateCandidates(
         {
-            csvFile: "to_follow.csv",
+            csvFile: TO_FOLLOW_CSV,
             decisionFile: SKIP_FILE,
             listName: "to-follow-back",
             choiceName: "skip",
@@ -903,7 +921,7 @@ export async function getToFollow(prune = true): Promise<number> {
 export async function getRemoveFollowerCandidates(prune = true): Promise<number> {
     return regenerateCandidates(
         {
-            csvFile: "remove_followers.csv",
+            csvFile: REMOVE_CSV,
             decisionFile: REMOVE_PICKS_FILE,
             listName: "followers",
             choiceName: "remove",
@@ -927,19 +945,19 @@ export async function getRemoveFollowerCandidates(prune = true): Promise<number>
 // API symmetry but unused.
 export async function getMutuals(prune = true): Promise<number> {
     void prune;
-    const followingPath = path.resolve("data", "following.txt");
-    const followersPath = path.resolve("data", "followers.txt");
+    const followingPath = path.resolve("data", FOLLOWING_FILE);
+    const followersPath = path.resolve("data", FOLLOWERS_FILE);
     if (!fs.existsSync(followingPath) || !fs.existsSync(followersPath)) {
         logger.error(
             'I don\'t know who follows you / who you follow yet. Run "Update my lists" first.'
         );
         return 0;
     }
-    const following = readUserSet("following.txt");
-    const followers = readUserSet("followers.txt");
+    const following = readUserSet(FOLLOWING_FILE);
+    const followers = readUserSet(FOLLOWERS_FILE);
     const mutuals = [...following].filter((u) => followers.has(u));
 
-    const csvPath = path.resolve("data", "mutuals.csv");
+    const csvPath = path.resolve("data", MUTUALS_CSV);
     fs.mkdirSync("data", { recursive: true });
     const prev = readCsvUsernames(csvPath);
 
@@ -1201,7 +1219,7 @@ async function unfollowUser(
 
     // No popup appears; the only reliable signal is the button flipping to
     // "Follow"/"Seguir". Poll for it instead of waiting on a network request.
-    if (await ig.waitUntilNotFollowing(20000)) {
+    if (await ig.waitUntilNotFollowing()) {
         logger.info(`Unfollowed ${userName}`);
         return "unfollowed";
     }
@@ -1234,10 +1252,10 @@ async function refreshDerivedLists(): Promise<void> {
 }
 
 export async function unfollow(page: Page) {
-    const stopUserName = process.env.STOP_USERNAME;
+    const stopUserName = STOP_USERNAME;
     const ig = new InstagramPage(page);
 
-    const csvPath = path.resolve("data", "unfollowers.csv");
+    const csvPath = path.resolve("data", UNFOLLOWERS_CSV);
     if (!fs.existsSync(csvPath)) {
         logger.error(
             'You don\'t have a "to unfollow" list yet. Build it from "Update my lists" first.'
@@ -1278,7 +1296,7 @@ export async function unfollow(page: Page) {
         `Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective unfollows only).`
     );
 
-    const unfollowedPath = path.resolve("data", "unfollowed.txt");
+    const unfollowedPath = path.resolve("data", UNFOLLOWED_FILE);
     if (!fs.existsSync(unfollowedPath))
         fs.writeFileSync(unfollowedPath, "", "utf-8");
 
@@ -1359,7 +1377,7 @@ export async function unfollow(page: Page) {
             recordAction(UNFOLLOW_HISTORY_FILE);
             fs.appendFileSync(unfollowedPath, user + "\n", "utf-8");
             // Keep the ground truth current: I no longer follow them.
-            setMembership("following.txt", user, false);
+            setMembership(FOLLOWING_FILE, user, false);
             changed = true;
         }
 
@@ -1420,7 +1438,7 @@ async function removeFollowerUser(
 
 export async function runRemoveFollowers(page: Page) {
     const ig = new InstagramPage(page);
-    const csvPath = path.resolve("data", "remove_followers.csv");
+    const csvPath = path.resolve("data", REMOVE_CSV);
     if (!fs.existsSync(csvPath)) {
         logger.error(
             'You don\'t have a followers list yet. Build it from "Update my lists" first.'
@@ -1520,7 +1538,7 @@ export async function runRemoveFollowers(page: Page) {
             setDecision(REMOVE_PICKS_FILE, user, false);
             recordAction(REMOVE_HISTORY_FILE);
             // Keep the ground truth current: they no longer follow me.
-            setMembership("followers.txt", user, false);
+            setMembership(FOLLOWERS_FILE, user, false);
             changed = true;
         }
 
@@ -1547,7 +1565,7 @@ export async function runRemoveFollowers(page: Page) {
 
 export async function runMutuals(page: Page) {
     const ig = new InstagramPage(page);
-    const csvPath = path.resolve("data", "mutuals.csv");
+    const csvPath = path.resolve("data", MUTUALS_CSV);
     if (!fs.existsSync(csvPath)) {
         logger.error(
             'You don\'t have a mutuals list yet. Build it from "Update my lists" first.'
@@ -1637,7 +1655,7 @@ export async function runMutuals(page: Page) {
             blockSleeps = 0;
             if (r1 === "unfollowed") {
                 recordAction(UNFOLLOW_HISTORY_FILE);
-                setMembership("following.txt", user, false); // I no longer follow them
+                setMembership(FOLLOWING_FILE, user, false); // I no longer follow them
                 changed = true;
                 await pace();
             }
@@ -1666,7 +1684,7 @@ export async function runMutuals(page: Page) {
                 blockSleeps = 0;
                 if (r2 === "removed") {
                     recordAction(REMOVE_HISTORY_FILE);
-                    setMembership("followers.txt", user, false); // they no longer follow me
+                    setMembership(FOLLOWERS_FILE, user, false); // they no longer follow me
                     changed = true;
                     await pace();
                 } else if (r2 === "control-not-found") {
@@ -1753,7 +1771,7 @@ async function followUser(
     // "Following"/"Siguiendo" - or, for a PRIVATE account, to "Requested"/
     // "Solicitado" (a pending request, which still counts as done). Both are
     // covered by TEXT.following.
-    if (await ig.waitUntilFollowing(20000)) {
+    if (await ig.waitUntilFollowing()) {
         logger.info(`Followed ${userName}`);
         return "followed";
     }
@@ -1778,10 +1796,10 @@ async function followUser(
 }
 
 export async function followBack(page: Page) {
-    const stopUserName = process.env.STOP_USERNAME;
+    const stopUserName = STOP_USERNAME;
     const ig = new InstagramPage(page);
 
-    const csvPath = path.resolve("data", "to_follow.csv");
+    const csvPath = path.resolve("data", TO_FOLLOW_CSV);
     if (!fs.existsSync(csvPath)) {
         logger.error(
             'You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.'
@@ -1821,7 +1839,7 @@ export async function followBack(page: Page) {
         `Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective follows only).`
     );
 
-    const followedPath = path.resolve("data", "followed.txt");
+    const followedPath = path.resolve("data", FOLLOWED_FILE);
     if (!fs.existsSync(followedPath))
         fs.writeFileSync(followedPath, "", "utf-8");
 
@@ -1891,14 +1909,14 @@ export async function followBack(page: Page) {
             recordAction(FOLLOW_HISTORY_FILE);
             fs.appendFileSync(followedPath, user + "\n", "utf-8");
             // Keep the ground truth current: I now follow them.
-            setMembership("following.txt", user, true);
+            setMembership(FOLLOWING_FILE, user, true);
             changed = true;
         } else if (result === "already-following") {
             // The profile shows I already follow (or requested) them, but they
             // were still in the to-follow list, so following.txt was stale. Fix
             // it, otherwise they'd reappear on the next rebuild. (Not an
             // effective action, so it isn't paced or counted.)
-            setMembership("following.txt", user, true);
+            setMembership(FOLLOWING_FILE, user, true);
             changed = true;
         }
 
@@ -2205,7 +2223,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     await new InstagramPage(page).ensureSession();
 
     const context = page.context();
-    const AHEAD = 3; // profiles preloaded ahead (in background tabs)
+    const AHEAD = TIMING.reviewPreloadAhead; // profiles preloaded ahead (in background tabs)
 
     const pagesByIndex = new Map<number, Page>();
     let cursor = startIndex;
@@ -2253,9 +2271,9 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     function applyInconsistency(username: string, v: Verdict) {
         if (v.truth) {
             if (v.truth.followerOfMe !== undefined)
-                setMembership("followers.txt", username, v.truth.followerOfMe);
+                setMembership(FOLLOWERS_FILE, username, v.truth.followerOfMe);
             if (v.truth.iFollowThem !== undefined)
-                setMembership("following.txt", username, v.truth.iFollowThem);
+                setMembership(FOLLOWING_FILE, username, v.truth.iFollowThem);
         }
         dropFromCsv(username);
         listsDirty = true;
@@ -2425,11 +2443,11 @@ export async function reviewUnfollowers(
     page: Page,
     scope: ReviewScope = "marked"
 ) {
-    const csvPath = path.resolve("data", "unfollowers.csv");
+    const csvPath = path.resolve("data", UNFOLLOWERS_CSV);
     await reviewList(
         page,
         {
-            csvFile: "unfollowers.csv",
+            csvFile: UNFOLLOWERS_CSV,
             decisionFile: KEEP_FILE,
             reviewedFile: REVIEWED_UNFOLLOW_FILE,
             progressFile: PROGRESS_UNFOLLOW_FILE,
@@ -2465,11 +2483,11 @@ export async function reviewToFollow(
     page: Page,
     scope: ReviewScope = "marked"
 ) {
-    const csvPath = path.resolve("data", "to_follow.csv");
+    const csvPath = path.resolve("data", TO_FOLLOW_CSV);
     await reviewList(
         page,
         {
-            csvFile: "to_follow.csv",
+            csvFile: TO_FOLLOW_CSV,
             decisionFile: SKIP_FILE,
             reviewedFile: REVIEWED_FOLLOW_FILE,
             progressFile: PROGRESS_FOLLOW_FILE,
@@ -2515,8 +2533,8 @@ export async function reviewRemoveFollowers(
     group: RemoveGroup = "all",
     scope: ReviewScope = "unreviewed"
 ) {
-    const csvPath = path.resolve("data", "remove_followers.csv");
-    const following = readUserSet("following.txt");
+    const csvPath = path.resolve("data", REMOVE_CSV);
+    const following = readUserSet(FOLLOWING_FILE);
     const skip = new Set(readDecisions(SKIP_FILE).keys());
     const extraFilter =
         group === "fans"
@@ -2534,7 +2552,7 @@ export async function reviewRemoveFollowers(
     await reviewList(
         page,
         {
-            csvFile: "remove_followers.csv",
+            csvFile: REMOVE_CSV,
             reviewedFile: REVIEWED_REMOVE_FILE,
             progressFile: PROGRESS_REMOVE_FILE,
             missingMsg:
@@ -2574,11 +2592,11 @@ export async function reviewMutuals(
     page: Page,
     scope: ReviewScope = "unreviewed"
 ) {
-    const csvPath = path.resolve("data", "mutuals.csv");
+    const csvPath = path.resolve("data", MUTUALS_CSV);
     await reviewList(
         page,
         {
-            csvFile: "mutuals.csv",
+            csvFile: MUTUALS_CSV,
             reviewedFile: REVIEWED_MUTUALS_FILE,
             progressFile: PROGRESS_MUTUALS_FILE,
             missingMsg:

@@ -1,8 +1,9 @@
 import winston from "winston";
 import { format } from "date-fns-tz";
+import { LOG_TZ } from "./config.ts";
 
 const timezoned = () => {
-  return format(new Date(), "yyyy-MM-dd HH:mm:ss", { timeZone: "America/Argentina/Buenos_Aires" });
+  return format(new Date(), "yyyy-MM-dd HH:mm:ss", { timeZone: LOG_TZ });
 };
 
 export const logger = winston.createLogger({
