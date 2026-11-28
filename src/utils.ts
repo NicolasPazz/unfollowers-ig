@@ -2129,6 +2129,17 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     logger.info(
         `${ui.heading}: reviewing ${users.length - startIndex} real profiles.`
     );
+    // Spell out the keyboard controls up front (they also appear as buttons).
+    // Arrows map to the first two choices; number keys 1..N to all of them.
+    const keyHint = ui.actions
+        .map((a, idx) => {
+            const key = idx === 0 ? "←/1" : idx === 1 ? "→/2" : `${idx + 1}`;
+            return `${key}=${a.label}`;
+        })
+        .join(", ");
+    logger.info(
+        `Keyboard: ${keyHint}, Esc=Quit. (The "All: ..." bulk buttons are click-only.)`
+    );
 
     const barArgBase = {
         actions: ui.actions.map((a) => ({
