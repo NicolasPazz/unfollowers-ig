@@ -76,7 +76,11 @@ export const SELECTORS = {
 // Text matchers for Instagram's own labels/messages, tolerant to the UI
 // language (Spanish / English) so detection works without the user noticing.
 export const TEXT = {
-    following: /^(siguiendo|following|solicitado|requested)/i,
+    // "You follow them" states. Includes the pending follow-request label a
+    // PRIVATE account shows after you ask to follow: Instagram renders this as
+    // "Solicitado" or "Pendiente" (ES) / "Requested" or "Pending" (EN) depending
+    // on the UI variant - all mean the request is in and must count as following.
+    following: /^(siguiendo|following|solicitado|requested|pendiente|pending)/i,
     notFollowing: /^(seguir|follow)/i,
     // The follow button offers to follow them BACK, which only appears when THEY
     // already follow you. Distinguishes "Seguir también"/"Follow back" (they
