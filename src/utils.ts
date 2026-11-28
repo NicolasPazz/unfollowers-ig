@@ -1070,7 +1070,7 @@ const MAX_BLOCK_SLEEPS = 16; // ~48 h of patient waiting
 
 // Spacing between consecutive effective actions, derived from MAX_PER_HOUR with
 // +/-20% jitter so it never looks robotic. MAX_PER_DAY is NOT used here - it is a
-// hard cap enforced separately (see msUntilDailyCapResets).
+// hard cap enforced separately (see msUntilCapResets).
 function getRandomSleepMs(): number {
     if (!(MAX_PER_HOUR > 0)) return 0;
     const base = HOUR_MS / MAX_PER_HOUR; // e.g. 20/h -> 180 s
@@ -1124,13 +1124,29 @@ function actionsToday(fileName: string): number {
         .filter((t) => !Number.isNaN(t) && t >= windowStart).length;
 }
 
-// Calendar-day cap: the limit resets at the local DAILY_RESET_HOUR, NOT 24h
-// after each action. Returns 0 if another action is allowed now, else the time
-// until the next reset hour (plus a 1-min buffer) so the caller sleeps exactly
-// until reset.
-function msUntilDailyCapResets(fileName: string, cap: number): number {
-    if (!(cap > 0)) return 0;
-    if (actionsToday(fileName) < cap) return 0;
+// Every effective-action log that counts toward the shared daily cap. The cap
+// is ACCOUNT-WIDE (combined across unfollow + follow + remove), because
+// Instagram's write limits are roughly per-account, not per-action-type - three
+// separate 200/day caps would let a single day do ~600 writes and raise the
+// block risk.
+const ACTION_HISTORY_FILES = [
+    UNFOLLOW_HISTORY_FILE,
+    FOLLOW_HISTORY_FILE,
+    REMOVE_HISTORY_FILE,
+];
+
+// Total EFFECTIVE actions (of any type) in the current cap-window.
+function actionsTodayTotal(): number {
+    return ACTION_HISTORY_FILES.reduce((sum, f) => sum + actionsToday(f), 0);
+}
+
+// Calendar-day cap: the shared limit resets at the local DAILY_RESET_HOUR, NOT
+// 24h after each action. Returns 0 if another action is allowed now, else the
+// time until the next reset hour (plus a 1-min buffer) so the caller sleeps
+// exactly until reset.
+function msUntilCapResets(): number {
+    if (!(MAX_PER_DAY > 0)) return 0;
+    if (actionsTodayTotal() < MAX_PER_DAY) return 0;
     const n = new Date();
     const nextReset = new Date(capWindowStart(n));
     nextReset.setDate(nextReset.getDate() + 1);
@@ -1319,18 +1335,13 @@ export async function unfollow(page: Page) {
     let i = 0;
     while (i < usersToUnfollow.length) {
         // Rolling daily cap: wait (one long sleep, not a poll) until a slot
-        // frees. Only EFFECTIVE unfollows count toward it.
+        // frees. Only EFFECTIVE actions count, shared across all action types.
         let waitMs: number;
-        while (
-            (waitMs = msUntilDailyCapResets(
-                UNFOLLOW_HISTORY_FILE,
-                MAX_PER_DAY
-            )) > 0
-        ) {
+        while ((waitMs = msUntilCapResets()) > 0) {
             await longSleep(
                 page,
                 waitMs,
-                `Daily cap of ${MAX_PER_DAY} effective unfollows reached; resuming at ${RESET_LABEL}.`
+                `Daily cap of ${MAX_PER_DAY} effective actions reached; resuming at ${RESET_LABEL}.`
             );
         }
 
@@ -1486,12 +1497,12 @@ export async function runRemoveFollowers(page: Page) {
     while (i < usersToRemove.length) {
         let waitMs: number;
         while (
-            (waitMs = msUntilDailyCapResets(REMOVE_HISTORY_FILE, MAX_PER_DAY)) > 0
+            (waitMs = msUntilCapResets()) > 0
         ) {
             await longSleep(
                 page,
                 waitMs,
-                `Daily cap of ${MAX_PER_DAY} effective removals reached; resuming at ${RESET_LABEL}.`
+                `Daily cap of ${MAX_PER_DAY} effective actions reached; resuming at ${RESET_LABEL}.`
             );
         }
 
@@ -1609,13 +1620,13 @@ export async function runMutuals(page: Page) {
         setDecision(MUTUALS_DECISIONS_FILE, user, false);
     };
 
-    const waitCap = async (file: string) => {
+    const waitCap = async () => {
         let w: number;
-        while ((w = msUntilDailyCapResets(file, MAX_PER_DAY)) > 0) {
+        while ((w = msUntilCapResets()) > 0) {
             await longSleep(
                 page,
                 w,
-                `Daily cap of ${MAX_PER_DAY} reached; resuming at ${RESET_LABEL}.`
+                `Daily cap of ${MAX_PER_DAY} effective actions reached; resuming at ${RESET_LABEL}.`
             );
         }
     };
@@ -1635,7 +1646,7 @@ export async function runMutuals(page: Page) {
         let keep = false; // leave the row for retry if a step didn't resolve
         try {
             // Step 1: unfollow (both "unfollow" and "cut" start here).
-            await waitCap(UNFOLLOW_HISTORY_FILE);
+            await waitCap();
             const r1 = await unfollowUser(user, ig);
             if (r1 === "action-blocked") {
                 blockSleeps++;
@@ -1664,7 +1675,7 @@ export async function runMutuals(page: Page) {
 
             // Step 2: for "cut", also remove them as a follower.
             if (estado === "cut" && !keep) {
-                await waitCap(REMOVE_HISTORY_FILE);
+                await waitCap();
                 const r2 = await removeFollowerUser(user, ig);
                 if (r2 === "action-blocked") {
                     blockSleeps++;
@@ -1862,14 +1873,11 @@ export async function followBack(page: Page) {
     let i = 0;
     while (i < usersToFollow.length) {
         let waitMs: number;
-        while (
-            (waitMs = msUntilDailyCapResets(FOLLOW_HISTORY_FILE, MAX_PER_DAY)) >
-            0
-        ) {
+        while ((waitMs = msUntilCapResets()) > 0) {
             await longSleep(
                 page,
                 waitMs,
-                `Daily cap of ${MAX_PER_DAY} effective follows reached; resuming at ${RESET_LABEL}.`
+                `Daily cap of ${MAX_PER_DAY} effective actions reached; resuming at ${RESET_LABEL}.`
             );
         }
 
