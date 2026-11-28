@@ -2138,7 +2138,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
         })
         .join(", ");
     logger.info(
-        `Keyboard: ${keyHint}, Esc=Quit. (The "All: ..." bulk buttons are click-only.)`
+        `Keyboard: ${keyHint}, Backspace=Back, Esc=Quit. (The "All: ..." bulk buttons are click-only.)`
     );
 
     const barArgBase = {
@@ -2159,6 +2159,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     let busy = false;
     let finished = false;
     let listsDirty = false; // a consistency check corrected a relationship
+    const autoSkipped = new Set<number>(); // indices the consistency check skipped
 
     let resolveDone: () => void = () => {};
     const done = new Promise<void>((r) => (resolveDone = r));
@@ -2241,7 +2242,9 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
             const cur = pagesByIndex.get(cursor);
             if (cur) await cur.bringToFront().catch(() => {});
             if (await verifyCurrent()) return true;
-            // Inconsistent: close its tab (unless it's the main page) and advance.
+            // Inconsistent: remember it (so "back" steps over it), close its tab
+            // (unless it's the main page) and advance.
+            autoSkipped.add(cursor);
             const bad = pagesByIndex.get(cursor);
             pagesByIndex.delete(cursor);
             if (bad && bad !== page) bad.close().catch(() => {});
@@ -2265,6 +2268,32 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
             try {
                 if (action === "quit") {
                     await finishReview();
+                    return;
+                }
+
+                // Back: step to the previous profile to re-review a mistake. The
+                // earlier decision stays until you choose again; re-deciding just
+                // overwrites it. Doesn't re-run the auto-skip (it was already
+                // shown), so a consistent profile isn't skipped forward again.
+                if (action === "back") {
+                    // Step back over any auto-skipped profiles to the previous
+                    // one you actually saw.
+                    let target = cursor - 1;
+                    while (target >= startIndex && autoSkipped.has(target))
+                        target--;
+                    if (target < startIndex) {
+                        logger.info(
+                            "Already at the first profile - nothing to go back to."
+                        );
+                        return;
+                    }
+                    cursor = target;
+                    await ensureLoaded(cursor);
+                    const cur = pagesByIndex.get(cursor);
+                    if (cur) await cur.bringToFront().catch(() => {});
+                    logger.info(
+                        `Back to ${users[cursor]} (${cursor + 1}/${users.length}) - re-review it.`
+                    );
                     return;
                 }
 
@@ -2643,6 +2672,11 @@ function injectBar(arg: {
             panel.appendChild(b);
         }
 
+        // Go back to the previous profile to re-review a mistake.
+        const back = plainBtn("◀ Back");
+        back.addEventListener("click", () => call("back"));
+        panel.appendChild(back);
+
         const quit = plainBtn("Quit");
         quit.addEventListener("click", () => call("quit"));
         panel.appendChild(quit);
@@ -2679,6 +2713,11 @@ function injectBar(arg: {
                 if (e.key === "Escape") {
                     e.preventDefault();
                     call("quit");
+                    return;
+                }
+                if (e.key === "Backspace") {
+                    e.preventDefault();
+                    call("back");
                     return;
                 }
                 // Number keys 1..N pick the Nth choice; arrows map to the first
