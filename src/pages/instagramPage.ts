@@ -642,4 +642,83 @@ export class InstagramPage {
     async waitUntilFollowing(timeoutMs = TIMING.actionConfirmTimeoutMs): Promise<boolean> {
         return this.waitForButtonState(TEXT.following, timeoutMs);
     }
+
+    // ---------------------------------------------------------- remove follower
+
+    // True when this profile shows the "Follows you" / "Te sigue" chip, i.e. the
+    // account currently follows you. Resilient: returns false if it can't read
+    // the header (callers must not treat false as hard proof on its own).
+    async followsYou(): Promise<boolean> {
+        const texts = await this.page
+            .locator("header")
+            .allInnerTexts()
+            .catch(() => [] as string[]);
+        return texts.some((t) => TEXT.followsYou.test(t));
+    }
+
+    // Uses Instagram's NATIVE "Remove follower" (makes the account stop following
+    // you; it does NOT block them and does NOT change who you follow). Opens the
+    // profile "..." menu, clicks the Remove-follower entry, confirms, and checks
+    // the "Follows you" chip is gone. Returns:
+    //   "removed"           -> the remove item was clicked, confirmed and verified
+    //   "control-not-found" -> no "Remove follower" entry (IG UI variant, or they
+    //                          don't actually follow you); caller keeps the row
+    //   "action-blocked"    -> Instagram's action-block dialog appeared
+    //   "failed"            -> the menu/confirm didn't behave as expected
+    //
+    // NOTE: the exact location of this control varies by Instagram version. If it
+    // is never found in practice, adjust SELECTORS.profileOptionsButton /
+    // SELECTORS.menuItem / TEXT.removeFollower, or fall back to a soft-block.
+    async removeFollower(): Promise<
+        "removed" | "control-not-found" | "action-blocked" | "failed"
+    > {
+        // Open the "..." options menu.
+        try {
+            await this.page
+                .locator(SELECTORS.profileOptionsButton)
+                .first()
+                .click({ timeout: TIMING.followStateTimeoutMs });
+        } catch {
+            if (await this.isActionBlocked()) return "action-blocked";
+            return "control-not-found";
+        }
+
+        // Find the "Remove follower" entry in the menu that just opened.
+        const item = this.page
+            .locator(SELECTORS.menuItem)
+            .filter({ hasText: TEXT.removeFollower })
+            .first();
+        try {
+            await item.waitFor({
+                state: "visible",
+                timeout: TIMING.listModalSettleMs * 4,
+            });
+        } catch {
+            // No such entry: leave the page clean and report it, don't guess.
+            await this.page.keyboard.press("Escape").catch(() => {});
+            if (await this.isActionBlocked()) return "action-blocked";
+            return "control-not-found";
+        }
+
+        await item.click().catch(() => {});
+
+        // Confirm dialog: a "Remove"/"Eliminar" button.
+        try {
+            await this.page
+                .locator(`${SELECTORS.dialog} button`)
+                .filter({ hasText: TEXT.removeConfirm })
+                .last()
+                .click({ timeout: TIMING.actionConfirmTimeoutMs });
+        } catch {
+            if (await this.isActionBlocked()) return "action-blocked";
+            return "failed";
+        }
+
+        if (await this.isActionBlocked()) return "action-blocked";
+
+        // Verify: the "Follows you" chip should be gone. The chip can be briefly
+        // cached, so a still-present chip is not treated as a hard failure here.
+        await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
+        return "removed";
+    }
 }

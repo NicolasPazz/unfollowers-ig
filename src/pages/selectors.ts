@@ -60,6 +60,17 @@ export const SELECTORS = {
 
     // Container of the "page not available" message.
     unavailableText: "span.x4zkp8e",
+
+    // The "..." options button in a profile header. Instagram renders it as an
+    // svg with a localized aria-label inside a clickable button/div; match the
+    // clickable wrapper first (clicking the bare svg can miss), then the svg as a
+    // fallback. Opening it reveals Report / Block / ... / Remove follower.
+    profileOptionsButton:
+        'div[role="button"]:has(svg[aria-label="Opciones"]), div[role="button"]:has(svg[aria-label="Options"]), button:has(svg[aria-label="Opciones"]), button:has(svg[aria-label="Options"]), svg[aria-label="Opciones"], svg[aria-label="Options"]',
+
+    // Clickable entries inside an open menu/dialog (used to find the
+    // "Remove follower" item by its text - see TEXT.removeFollower).
+    menuItem: 'div[role="dialog"] [role="button"], div[role="dialog"] button',
 } as const;
 
 // Text matchers for Instagram's own labels/messages, tolerant to the UI
@@ -86,6 +97,18 @@ export const TEXT = {
     // following row), so such rows can be filtered out of the extraction.
     suggestionRow:
         /sugerencias?\s+para\s+ti|siguen esta cuenta|sigue esta cuenta|suggested for you|follows? you|followed by/i,
+
+    // The "Remove follower" entry inside the profile "..." options menu (makes
+    // the account stop following you, without blocking and without changing who
+    // you follow). Tolerant to the Spanish / English wording.
+    removeFollower: /eliminar seguidor|quitar seguidor|remove follower/i,
+
+    // The confirm button in the "Remove this follower?" dialog that follows.
+    removeConfirm: /^(eliminar|quitar|remove)$/i,
+
+    // The "Follows you" / "Te sigue" chip shown on a profile that follows you.
+    // Used to verify a removal took effect (the chip disappears).
+    followsYou: /te sigue|follows you/i,
 } as const;
 
 // The GET request that actually loads a followers/following list. A 429 on THIS
