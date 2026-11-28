@@ -1750,9 +1750,19 @@ async function followUser(
     await ig.clickFollow();
 
     // Like unfollow, there's no popup: confirm by the button flipping to
-    // "Following"/"Siguiendo" (or "Requested" for private accounts).
+    // "Following"/"Siguiendo" - or, for a PRIVATE account, to "Requested"/
+    // "Solicitado" (a pending request, which still counts as done). Both are
+    // covered by TEXT.following.
     if (await ig.waitUntilFollowing(20000)) {
         logger.info(`Followed ${userName}`);
+        return "followed";
+    }
+
+    // Private accounts sometimes settle to "Solicitado" a beat after the poll
+    // window; re-read the button once directly before giving up/retrying, so a
+    // pending request isn't mislabelled as "not confirmed".
+    if (await ig.isFollowing()) {
+        logger.info(`Followed ${userName} (request sent - private account).`);
         return "followed";
     }
 
@@ -1881,6 +1891,13 @@ export async function followBack(page: Page) {
             recordAction(FOLLOW_HISTORY_FILE);
             fs.appendFileSync(followedPath, user + "\n", "utf-8");
             // Keep the ground truth current: I now follow them.
+            setMembership("following.txt", user, true);
+            changed = true;
+        } else if (result === "already-following") {
+            // The profile shows I already follow (or requested) them, but they
+            // were still in the to-follow list, so following.txt was stale. Fix
+            // it, otherwise they'd reappear on the next rebuild. (Not an
+            // effective action, so it isn't paced or counted.)
             setMembership("following.txt", user, true);
             changed = true;
         }
