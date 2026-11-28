@@ -1724,13 +1724,15 @@ function injectBar(arg: {
     );
     bar.innerHTML =
         '<div style="pointer-events:auto;display:flex;align-items:center;gap:10px;background:rgba(10,10,15,.92);border:1px solid #2a2a35;border-radius:16px;padding:10px 14px;box-shadow:0 10px 40px rgba(0,0,0,.55)">' +
-        '<span style="color:#aaa;font-size:13px;min-width:54px">' +
+        // Fixed-width counter and NO username here: the profile page itself
+        // shows whose account it is, and leaving the variable-width @handle out
+        // keeps the bar a constant width. Since the bar is centered, that means
+        // the buttons always sit in the exact same spot - so you can click (or
+        // use the arrow keys) fast without the target moving under you.
+        '<span style="color:#aaa;font-size:13px;width:70px;text-align:center;display:inline-block">' +
         (arg.index + 1) +
         " / " +
         arg.total +
-        "</span>" +
-        '<span style="color:#fff;font-size:13px;font-weight:700;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">@' +
-        username +
         "</span>" +
         '<button id="__ig_yes" style="border:none;border-radius:12px;background:' +
         arg.primaryColor +
