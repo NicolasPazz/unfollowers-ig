@@ -36,6 +36,12 @@ const REVIEWED_REMOVE_FILE = "reviewed_remove.txt";
 const REMOVE_PICKS_FILE = "remove_followers_picks.txt";
 const PROGRESS_REMOVE_FILE = "review_progress_remove.txt";
 
+// Mutuals flow files. mutuals.csv is 3-state (estado = none|unfollow|cut); the
+// picks survive a rebuild via MUTUALS_DECISIONS_FILE (username<TAB>estado).
+const REVIEWED_MUTUALS_FILE = "reviewed_mutuals.txt";
+const MUTUALS_DECISIONS_FILE = "mutuals_decisions.txt";
+const PROGRESS_MUTUALS_FILE = "review_progress_mutuals.txt";
+
 // ---------------------------------------------------------------------------
 //  Scraping: followers / following / unfollowers
 // ---------------------------------------------------------------------------
@@ -183,9 +189,11 @@ const SNAPSHOT_FILES = [
     "unfollowers.csv",
     "to_follow.csv",
     "remove_followers.csv",
+    "mutuals.csv",
     KEEP_FILE,
     SKIP_FILE,
     REMOVE_PICKS_FILE,
+    MUTUALS_DECISIONS_FILE,
 ];
 
 // Append-only log of decisions (kept / skipped) that a regeneration pruned, so
@@ -833,6 +841,7 @@ export async function scrapeUntilStable(
             await getUnfollowers(true);
             await getToFollow(true);
             await getRemoveFollowerCandidates(true);
+            await getMutuals(true);
             backupSnapshot(true);
             logger.info("Your lists are up to date.");
         }
@@ -897,6 +906,119 @@ export async function getRemoveFollowerCandidates(prune = true): Promise<number>
         },
         prune
     );
+}
+
+// Mutuals = accounts you BOTH follow (following ∩ followers). Its CSV is 3-state
+// (estado = none | unfollow | cut), default "none". Picks survive a rebuild via
+// MUTUALS_DECISIONS_FILE. Like the remove list, it is never auto-pruned on
+// absence (a departed mutual just stops being a row); `prune` is accepted for
+// API symmetry but unused.
+export async function getMutuals(prune = true): Promise<number> {
+    void prune;
+    const followingPath = path.resolve("data", "following.txt");
+    const followersPath = path.resolve("data", "followers.txt");
+    if (!fs.existsSync(followingPath) || !fs.existsSync(followersPath)) {
+        logger.error(
+            'I don\'t know who follows you / who you follow yet. Run "Update my lists" first.'
+        );
+        return 0;
+    }
+    const following = readUserSet("following.txt");
+    const followers = readUserSet("followers.txt");
+    const mutuals = [...following].filter((u) => followers.has(u));
+
+    const csvPath = path.resolve("data", "mutuals.csv");
+    fs.mkdirSync("data", { recursive: true });
+    const prev = readCsvUsernames(csvPath);
+
+    // Persisted estado picks, seeded from any existing CSV rows so older picks
+    // survive even the first rebuild after this file appears.
+    const decisions = readDecisions(MUTUALS_DECISIONS_FILE);
+    if (fs.existsSync(csvPath)) {
+        for (const line of fs
+            .readFileSync(csvPath, "utf-8")
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .slice(1)) {
+            const cols = line.split(";");
+            const estado = cols[0]?.trim().toLowerCase() ?? "none";
+            if (
+                cols[1] &&
+                (estado === "unfollow" || estado === "cut") &&
+                !decisions.has(cols[1])
+            )
+                decisions.set(cols[1], estado);
+        }
+    }
+    writeDecisions(MUTUALS_DECISIONS_FILE, decisions);
+
+    const rows = mutuals.map((u) => {
+        const estado = decisions.get(u) || "none";
+        return `${estado};${u};https://www.instagram.com/${u}/`;
+    });
+    fs.writeFileSync(
+        csvPath,
+        "estado;usuario;url\n" + (rows.length ? rows.join("\n") + "\n" : ""),
+        "utf-8"
+    );
+
+    const added = mutuals.filter((u) => !prev.has(u)).length;
+    logger.info(
+        `Your "mutuals" list: ${mutuals.length} account(s) (${added} new).`
+    );
+    return added;
+}
+
+// Persist a mutuals choice: estado in the CSV, the decisions file and the
+// reviewed ledger. estado "none" clears the pick; "unfollow"/"cut" set it.
+function setMutualEstado(csvPath: string, username: string, estado: string) {
+    const lines = fs
+        .readFileSync(csvPath, "utf-8")
+        .split(/\r?\n/)
+        .filter(Boolean);
+    if (lines.length !== 0) {
+        const header = lines[0];
+        const data = lines.slice(1).map((line) => {
+            const cols = line.split(";");
+            if (cols[1] === username) cols[0] = estado;
+            return cols.join(";");
+        });
+        fs.writeFileSync(csvPath, [header, ...data].join("\n") + "\n", "utf-8");
+    }
+    const decisions = readDecisions(MUTUALS_DECISIONS_FILE);
+    if (estado === "none") decisions.delete(username);
+    else decisions.set(username, estado);
+    writeDecisions(MUTUALS_DECISIONS_FILE, decisions);
+    stampReviewed(REVIEWED_MUTUALS_FILE, username);
+}
+
+function setMutualEstadoMany(
+    csvPath: string,
+    usernames: string[],
+    estado: string
+) {
+    if (usernames.length === 0) return;
+    const target = new Set(usernames);
+    const lines = fs
+        .readFileSync(csvPath, "utf-8")
+        .split(/\r?\n/)
+        .filter(Boolean);
+    if (lines.length !== 0) {
+        const header = lines[0];
+        const data = lines.slice(1).map((line) => {
+            const cols = line.split(";");
+            if (cols[1] && target.has(cols[1])) cols[0] = estado;
+            return cols.join(";");
+        });
+        fs.writeFileSync(csvPath, [header, ...data].join("\n") + "\n", "utf-8");
+    }
+    const decisions = readDecisions(MUTUALS_DECISIONS_FILE);
+    for (const u of usernames) {
+        if (estado === "none") decisions.delete(u);
+        else decisions.set(u, estado);
+    }
+    writeDecisions(MUTUALS_DECISIONS_FILE, decisions);
+    stampReviewedMany(REVIEWED_MUTUALS_FILE, usernames);
 }
 
 // ---------------------------------------------------------------------------
@@ -1380,6 +1502,157 @@ export async function runRemoveFollowers(page: Page) {
     }
 
     logger.info("Remove-follower process finished.");
+}
+
+// ---------------------------------------------------------------------------
+//  Run mutuals decisions (unfollow and/or remove-follower per account)
+// ---------------------------------------------------------------------------
+
+export async function runMutuals(page: Page) {
+    const ig = new InstagramPage(page);
+    const csvPath = path.resolve("data", "mutuals.csv");
+    if (!fs.existsSync(csvPath)) {
+        logger.error(
+            'You don\'t have a mutuals list yet. Build it from "Update my lists" first.'
+        );
+        return;
+    }
+
+    const jobs = fs
+        .readFileSync(csvPath, "utf-8")
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .slice(1)
+        .map((l) => l.split(";"))
+        .filter(
+            (c) => c[1] && (c[0] === "unfollow" || c[0] === "cut")
+        )
+        .map((c) => ({ user: c[1] as string, estado: c[0] as string }));
+    if (jobs.length === 0) {
+        logger.error(
+            'No mutuals are marked to act on. Pick some in "Review" first.'
+        );
+        return;
+    }
+    logger.info(`${jobs.length} mutual(s) marked (unfollow / cut).`);
+    logger.info(
+        `Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day per action type.`
+    );
+
+    const clearRow = (user: string) => {
+        const cur = fs
+            .readFileSync(csvPath, "utf-8")
+            .split(/\r?\n/)
+            .filter(Boolean);
+        const [curHeader, ...curData] = cur;
+        const updated = curData.filter((row) => row.split(";")[1] !== user);
+        fs.writeFileSync(
+            csvPath,
+            [curHeader, ...updated].join("\n") + "\n",
+            "utf-8"
+        );
+        setDecision(MUTUALS_DECISIONS_FILE, user, false);
+    };
+
+    const waitCap = async (file: string) => {
+        let w: number;
+        while ((w = msUntilDailyCapResets(file, MAX_PER_DAY)) > 0) {
+            await longSleep(
+                page,
+                w,
+                `Daily cap of ${MAX_PER_DAY} reached; resuming at ${RESET_LABEL}.`
+            );
+        }
+    };
+    const pace = async () => {
+        const s = getRandomSleepMs();
+        if (s > 0) {
+            logger.info(`Waiting ${(s / 60000).toFixed(2)} minutes...`);
+            await page.waitForTimeout(s);
+        }
+    };
+
+    let blockSleeps = 0;
+    let i = 0;
+    while (i < jobs.length) {
+        const { user, estado } = jobs[i] as { user: string; estado: string };
+        let keep = false; // leave the row for retry if a step didn't resolve
+        try {
+            // Step 1: unfollow (both "unfollow" and "cut" start here).
+            await waitCap(UNFOLLOW_HISTORY_FILE);
+            const r1 = await unfollowUser(user, ig);
+            if (r1 === "action-blocked") {
+                blockSleeps++;
+                if (blockSleeps > MAX_BLOCK_SLEEPS) {
+                    logger.error(
+                        `Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits - stopping. Check the account manually before retrying.`
+                    );
+                    break;
+                }
+                await longSleep(
+                    page,
+                    withJitter(BLOCK_BACKOFF_MS),
+                    `Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
+                );
+                continue; // retry the whole user
+            }
+            blockSleeps = 0;
+            if (r1 === "unfollowed") {
+                recordAction(UNFOLLOW_HISTORY_FILE);
+                await pace();
+            }
+            // Unfollow unresolved (e.g. "failed"/"unknown"): keep for retry.
+            if (r1 === "failed") keep = true;
+
+            // Step 2: for "cut", also remove them as a follower.
+            if (estado === "cut" && !keep) {
+                await waitCap(REMOVE_HISTORY_FILE);
+                const r2 = await removeFollowerUser(user, ig);
+                if (r2 === "action-blocked") {
+                    blockSleeps++;
+                    if (blockSleeps > MAX_BLOCK_SLEEPS) {
+                        logger.error(
+                            `Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits - stopping. Check the account manually before retrying.`
+                        );
+                        break;
+                    }
+                    await longSleep(
+                        page,
+                        withJitter(BLOCK_BACKOFF_MS),
+                        `Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
+                    );
+                    continue; // retry; the unfollow above is a no-op now
+                }
+                blockSleeps = 0;
+                if (r2 === "removed") {
+                    recordAction(REMOVE_HISTORY_FILE);
+                    await pace();
+                } else if (r2 === "control-not-found") {
+                    logger.warn(
+                        `${user}: unfollowed, but couldn't find the "Remove follower" control - leaving them as a follower; keeping to retry the removal. Tell me if this persists.`
+                    );
+                    keep = true;
+                } else if (r2 === "failed") {
+                    keep = true;
+                }
+            }
+        } catch (err) {
+            logger.error(
+                `${user}: unexpected error (${
+                    (err as Error).message.split("\n")[0]
+                }) - keeping for retry, continuing.`
+            );
+            i++;
+            continue;
+        }
+
+        if (!keep) clearRow(user);
+        else logger.info(`${user}: not fully done - will retry next run.`);
+        logger.info(`Done with ${user} (${estado}${keep ? ", partial" : ""}).`);
+        i++;
+    }
+
+    logger.info("Mutuals process finished.");
 }
 
 // ---------------------------------------------------------------------------
@@ -2071,6 +2344,41 @@ export async function reviewRemoveFollowers(
             applyMany: (us, key) =>
                 markMany(csvPath, us, key === "yes", REMOVE_PICKS_FILE, REVIEWED_REMOVE_FILE, true),
             extraFilter,
+        },
+        scope
+    );
+}
+
+// Review your mutuals (accounts you both follow) with three choices per account:
+//   Leave     -> keep the mutual follow as it is
+//   Unfollow  -> you stop following them (they still follow you)
+//   Cut both  -> unfollow AND remove them as a follower (end both directions)
+// The run (runMutuals) performs the chosen actions later. Default is Leave, so
+// nothing happens to a mutual you don't pick. Scope "unreviewed" (default) lets
+// you stop and resume; "all" re-shows everyone.
+export async function reviewMutuals(
+    page: Page,
+    scope: ReviewScope = "unreviewed"
+) {
+    const csvPath = path.resolve("data", "mutuals.csv");
+    await reviewList(
+        page,
+        {
+            csvFile: "mutuals.csv",
+            reviewedFile: REVIEWED_MUTUALS_FILE,
+            progressFile: PROGRESS_MUTUALS_FILE,
+            missingMsg:
+                'You don\'t have a mutuals list yet. Build it from "Update my lists" first.',
+            emptyMsg: "No mutuals to review for this choice.",
+            heading: "Mutuals",
+            // The action key IS the estado written to the CSV.
+            actions: [
+                { key: "none", label: "Leave", color: "#8899a6", log: "Leave (mutual)" },
+                { key: "unfollow", label: "Unfollow", color: "#e0245e", log: "Unfollow (mutual)" },
+                { key: "cut", label: "Cut both", color: "#b00020", log: "Cut both ways (mutual)" },
+            ],
+            apply: (u, key) => setMutualEstado(csvPath, u, key),
+            applyMany: (us, key) => setMutualEstadoMany(csvPath, us, key),
         },
         scope
     );
