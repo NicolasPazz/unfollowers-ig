@@ -1218,6 +1218,21 @@ async function unfollowUser(
     return "failed";
 }
 
+// Rebuilds every derived list (unfollowers / to-follow / remove / mutuals) from
+// the current followers.txt / following.txt WITHOUT a fresh scan. The run flows
+// keep followers/following in sync as they act (see setMembership calls), then
+// call this once at the end, so you never have to re-run "Update my lists" just
+// to see the effect of an unfollow/follow/remove. prune=false: this is an
+// incremental fix-up, so it must not drop keep/skip/pick decisions.
+async function refreshDerivedLists(): Promise<void> {
+    logger.info("Updating your other lists from what changed...");
+    await getUnfollowers(false);
+    await getToFollow(false);
+    await getRemoveFollowerCandidates(false);
+    await getMutuals(false);
+    logger.info("Lists updated.");
+}
+
 export async function unfollow(page: Page) {
     const stopUserName = process.env.STOP_USERNAME;
     const ig = new InstagramPage(page);
@@ -1282,6 +1297,7 @@ export async function unfollow(page: Page) {
     };
 
     let blockSleeps = 0;
+    let changed = false;
     let i = 0;
     while (i < usersToUnfollow.length) {
         // Rolling daily cap: wait (one long sleep, not a poll) until a slot
@@ -1342,6 +1358,9 @@ export async function unfollow(page: Page) {
         if (result === "unfollowed") {
             recordAction(UNFOLLOW_HISTORY_FILE);
             fs.appendFileSync(unfollowedPath, user + "\n", "utf-8");
+            // Keep the ground truth current: I no longer follow them.
+            setMembership("following.txt", user, false);
+            changed = true;
         }
 
         logger.info(`Done with ${user} (${result}).`);
@@ -1365,6 +1384,7 @@ export async function unfollow(page: Page) {
     }
 
     logger.info("Unfollow process finished for all users.");
+    if (changed) await refreshDerivedLists();
 }
 
 // ---------------------------------------------------------------------------
@@ -1443,6 +1463,7 @@ export async function runRemoveFollowers(page: Page) {
     };
 
     let blockSleeps = 0;
+    let changed = false;
     let i = 0;
     while (i < usersToRemove.length) {
         let waitMs: number;
@@ -1498,6 +1519,9 @@ export async function runRemoveFollowers(page: Page) {
             // Clear the pick too, so a later list rebuild won't re-add the row.
             setDecision(REMOVE_PICKS_FILE, user, false);
             recordAction(REMOVE_HISTORY_FILE);
+            // Keep the ground truth current: they no longer follow me.
+            setMembership("followers.txt", user, false);
+            changed = true;
         }
 
         logger.info(`Done with ${user} (${result}).`);
@@ -1514,6 +1538,7 @@ export async function runRemoveFollowers(page: Page) {
     }
 
     logger.info("Remove-follower process finished.");
+    if (changed) await refreshDerivedLists();
 }
 
 // ---------------------------------------------------------------------------
@@ -1585,6 +1610,7 @@ export async function runMutuals(page: Page) {
     };
 
     let blockSleeps = 0;
+    let changed = false;
     let i = 0;
     while (i < jobs.length) {
         const { user, estado } = jobs[i] as { user: string; estado: string };
@@ -1611,6 +1637,8 @@ export async function runMutuals(page: Page) {
             blockSleeps = 0;
             if (r1 === "unfollowed") {
                 recordAction(UNFOLLOW_HISTORY_FILE);
+                setMembership("following.txt", user, false); // I no longer follow them
+                changed = true;
                 await pace();
             }
             // Unfollow unresolved (e.g. "failed"/"unknown"): keep for retry.
@@ -1638,6 +1666,8 @@ export async function runMutuals(page: Page) {
                 blockSleeps = 0;
                 if (r2 === "removed") {
                     recordAction(REMOVE_HISTORY_FILE);
+                    setMembership("followers.txt", user, false); // they no longer follow me
+                    changed = true;
                     await pace();
                 } else if (r2 === "control-not-found") {
                     logger.warn(
@@ -1665,6 +1695,7 @@ export async function runMutuals(page: Page) {
     }
 
     logger.info("Mutuals process finished.");
+    if (changed) await refreshDerivedLists();
 }
 
 // ---------------------------------------------------------------------------
@@ -1799,6 +1830,7 @@ export async function followBack(page: Page) {
     };
 
     let blockSleeps = 0;
+    let changed = false;
     let i = 0;
     while (i < usersToFollow.length) {
         let waitMs: number;
@@ -1848,6 +1880,9 @@ export async function followBack(page: Page) {
         if (result === "followed") {
             recordAction(FOLLOW_HISTORY_FILE);
             fs.appendFileSync(followedPath, user + "\n", "utf-8");
+            // Keep the ground truth current: I now follow them.
+            setMembership("following.txt", user, true);
+            changed = true;
         }
 
         logger.info(`Done with ${user} (${result}).`);
@@ -1870,6 +1905,7 @@ export async function followBack(page: Page) {
     }
 
     logger.info("Follow process finished for all users.");
+    if (changed) await refreshDerivedLists();
 }
 
 // ===========================================================================
@@ -2363,14 +2399,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     // from the now-updated followers/following so all of them stay in sync.
     // prune=false: this is a targeted fix-up, not a full fresh scan, so we must
     // not drop keep/skip decisions here.
-    if (listsDirty) {
-        logger.info("Relationships changed during review - refreshing all lists...");
-        await getUnfollowers(false);
-        await getToFollow(false);
-        await getRemoveFollowerCandidates(false);
-        await getMutuals(false);
-        logger.info("Lists updated.");
-    }
+    if (listsDirty) await refreshDerivedLists();
 }
 
 // Review the unfollowers (people you follow who don't follow you back): decide
