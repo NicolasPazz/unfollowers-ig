@@ -78,6 +78,11 @@ export const SELECTORS = {
 export const TEXT = {
     following: /^(siguiendo|following|solicitado|requested)/i,
     notFollowing: /^(seguir|follow)/i,
+    // The follow button offers to follow them BACK, which only appears when THEY
+    // already follow you. Distinguishes "Seguir también"/"Follow back" (they
+    // follow me) from a plain "Seguir"/"Follow" (they don't). Checked before
+    // notFollowing, since "Seguir" is a prefix of "Seguir también".
+    followsBack: /seguir tambi[eé]n|follow back/i,
     unavailable: /no está disponible|isn't available|not available/i,
 
     // Instagram's "Action Blocked" / "Try again later" dialog - the signal that

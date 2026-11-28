@@ -66,6 +66,18 @@ function writeUserSet(fileName: string, set: Set<string>): void {
     fs.writeFileSync(p, set.size ? [...set].join("\n") + "\n" : "", "utf-8");
 }
 
+// Adds or removes a username from a ground-truth set file (followers.txt /
+// following.txt). Used by the review consistency check to record a relationship
+// change it saw directly on a profile (strong positive evidence, unlike the
+// lossy scrape). A no-op if the file is already in the wanted state.
+function setMembership(fileName: string, username: string, present: boolean): void {
+    const set = readUserSet(fileName);
+    if (present === set.has(username)) return;
+    if (present) set.add(username);
+    else set.delete(username);
+    writeUserSet(fileName, set);
+}
+
 // --- Decision files (keep / skip) -----------------------------------------
 // A decision file records the accounts you chose to keep following (or to skip
 // following back), one per line, each with the date you last made that choice:
@@ -2006,6 +2018,20 @@ interface ReviewAction {
     log: string; // log verb when this choice is made
 }
 
+// What the consistency check learned about a profile that no longer belongs in
+// the list being reviewed, so the ground-truth lists can be corrected.
+interface RelTruth {
+    followerOfMe?: boolean; // they follow me (true) / they don't (false)
+    iFollowThem?: boolean; // I follow them (true) / I don't (false)
+}
+// Verdict of checking one profile against the list's invariant.
+interface Verdict {
+    ok: boolean; // true = still belongs, review it normally
+    reason?: string; // why it no longer belongs (for the log)
+    truth?: RelTruth; // the correction to apply to followers/following
+}
+type ReviewVerify = (ig: InstagramPage) => Promise<Verdict>;
+
 // UI/behaviour differences between the review flows. Generalised to N actions:
 // the unfollow/follow flows pass two (act / leave); mutuals passes three. How a
 // choice is persisted is up to each flow via `apply`/`applyMany`, so reviewList
@@ -2022,6 +2048,9 @@ interface ReviewUI {
     apply: (username: string, key: string) => void; // persist ONE decision
     applyMany: (usernames: string[], key: string) => void; // persist a bulk decision
     extraFilter?: ((username: string) => boolean) | undefined; // extra subset filter (e.g. fans only)
+    // Checked when each profile opens: if it no longer fits this list, the
+    // account is auto-skipped and the correction is pushed to every list.
+    verify?: ReviewVerify | undefined;
 }
 
 // Tinder-style review shared by the unfollow and follow flows. "yes" marks the
@@ -2118,6 +2147,7 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     let cursor = startIndex;
     let busy = false;
     let finished = false;
+    let listsDirty = false; // a consistency check corrected a relationship
 
     let resolveDone: () => void = () => {};
     const done = new Promise<void>((r) => (resolveDone = r));
@@ -2140,6 +2170,72 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
 
     async function preloadWindow() {
         for (let i = cursor; i <= cursor + AHEAD; i++) await ensureLoaded(i);
+    }
+
+    // Drop a username from the review's own CSV (so it's neither reviewed nor
+    // acted on), used when a consistency check finds it no longer belongs.
+    function dropFromCsv(username: string) {
+        const cur = fs
+            .readFileSync(csvPath, "utf-8")
+            .split(/\r?\n/)
+            .filter(Boolean);
+        const [curHeader, ...curData] = cur;
+        const kept = curData.filter((row) => row.split(";")[1] !== username);
+        fs.writeFileSync(csvPath, [curHeader, ...kept].join("\n") + "\n", "utf-8");
+    }
+
+    // Apply a verdict's correction to the ground-truth lists + drop the row.
+    function applyInconsistency(username: string, v: Verdict) {
+        if (v.truth) {
+            if (v.truth.followerOfMe !== undefined)
+                setMembership("followers.txt", username, v.truth.followerOfMe);
+            if (v.truth.iFollowThem !== undefined)
+                setMembership("following.txt", username, v.truth.iFollowThem);
+        }
+        dropFromCsv(username);
+        listsDirty = true;
+        logger.info(
+            `Skipped ${username}: ${v.reason ?? "no longer in this list"} - updating your lists.`
+        );
+    }
+
+    // Checks the CURRENT profile against the list's invariant. Returns true to
+    // review it, false if it was auto-skipped (correction applied). An unreadable
+    // profile is treated as "still belongs" so a weak reading never drops a row.
+    async function verifyCurrent(): Promise<boolean> {
+        if (!ui.verify) return true;
+        const p = pagesByIndex.get(cursor);
+        if (!p) return true;
+        try {
+            const v = await ui.verify(new InstagramPage(p));
+            if (v.ok) return true;
+            applyInconsistency(users[cursor] as string, v);
+            return false;
+        } catch {
+            return true;
+        }
+    }
+
+    // Brings the cursor to the next profile that still belongs, auto-skipping
+    // (and correcting) any that don't. Finishes the review if the list ends.
+    // Returns true when a consistent profile is shown and front, false if ended.
+    async function settleCurrent(): Promise<boolean> {
+        while (true) {
+            if (cursor >= users.length) {
+                clearProgress(progressFile);
+                await finishReview();
+                return false;
+            }
+            await preloadWindow();
+            const cur = pagesByIndex.get(cursor);
+            if (cur) await cur.bringToFront().catch(() => {});
+            if (await verifyCurrent()) return true;
+            // Inconsistent: close its tab (unless it's the main page) and advance.
+            const bad = pagesByIndex.get(cursor);
+            pagesByIndex.delete(cursor);
+            if (bad && bad !== page) bad.close().catch(() => {});
+            cursor++;
+        }
     }
 
     async function finishReview() {
@@ -2189,18 +2285,12 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
 
                 const prev = pagesByIndex.get(cursor);
                 pagesByIndex.delete(cursor);
-                if (prev) prev.close().catch(() => {});
+                if (prev && prev !== page) prev.close().catch(() => {});
 
                 cursor++;
-                if (cursor >= users.length) {
-                    // Whole pass done: forget progress so next run starts fresh.
-                    clearProgress(progressFile);
-                    await finishReview();
-                    return;
-                }
-                await preloadWindow();
-                const cur = pagesByIndex.get(cursor);
-                if (cur) await cur.bringToFront().catch(() => {});
+                // Move to the next account that still belongs (auto-skipping and
+                // correcting any whose relationship changed).
+                await settleCurrent();
             } finally {
                 busy = false;
             }
@@ -2219,14 +2309,27 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
             total: users.length,
         })
         .catch(() => {});
-    await preloadWindow();
-    await page.bringToFront().catch(() => {});
+    // Show the first profile that still belongs (auto-skipping stale ones).
+    await settleCurrent();
 
     await done;
 
     // Close any preload tabs still open.
     for (const [, p] of pagesByIndex) {
         if (p !== page) await p.close().catch(() => {});
+    }
+
+    // If the consistency check corrected any relationships, rebuild EVERY list
+    // from the now-updated followers/following so all of them stay in sync.
+    // prune=false: this is a targeted fix-up, not a full fresh scan, so we must
+    // not drop keep/skip decisions here.
+    if (listsDirty) {
+        logger.info("Relationships changed during review - refreshing all lists...");
+        await getUnfollowers(false);
+        await getToFollow(false);
+        await getRemoveFollowerCandidates(false);
+        await getMutuals(false);
+        logger.info("Lists updated.");
     }
 }
 
@@ -2256,6 +2359,15 @@ export async function reviewUnfollowers(
                 updateMarcado(csvPath, u, key === "yes", KEEP_FILE, REVIEWED_UNFOLLOW_FILE),
             applyMany: (us, key) =>
                 markMany(csvPath, us, key === "yes", KEEP_FILE, REVIEWED_UNFOLLOW_FILE),
+            // Valid here = I follow them AND they don't follow me back.
+            verify: async (ig) => {
+                const r = await ig.relationshipSnapshot();
+                if (r.iFollow === "no")
+                    return { ok: false, reason: "you no longer follow them", truth: { iFollowThem: false } };
+                if (r.theyFollowMe === "yes")
+                    return { ok: false, reason: "they follow you back now", truth: { followerOfMe: true } };
+                return { ok: true };
+            },
         },
         scope
     );
@@ -2287,6 +2399,15 @@ export async function reviewToFollow(
                 updateMarcado(csvPath, u, key === "yes", SKIP_FILE, REVIEWED_FOLLOW_FILE),
             applyMany: (us, key) =>
                 markMany(csvPath, us, key === "yes", SKIP_FILE, REVIEWED_FOLLOW_FILE),
+            // Valid here = they follow me AND I don't follow them yet.
+            verify: async (ig) => {
+                const r = await ig.relationshipSnapshot();
+                if (r.iFollow === "yes")
+                    return { ok: false, reason: "you already follow them", truth: { iFollowThem: true } };
+                if (r.theyFollowMe === "no")
+                    return { ok: false, reason: "they no longer follow you", truth: { followerOfMe: false } };
+                return { ok: true };
+            },
         },
         scope
     );
@@ -2344,6 +2465,13 @@ export async function reviewRemoveFollowers(
             applyMany: (us, key) =>
                 markMany(csvPath, us, key === "yes", REMOVE_PICKS_FILE, REVIEWED_REMOVE_FILE, true),
             extraFilter,
+            // Valid here = they still follow me (there's something to remove).
+            verify: async (ig) => {
+                const r = await ig.relationshipSnapshot();
+                if (r.theyFollowMe === "no")
+                    return { ok: false, reason: "they no longer follow you", truth: { followerOfMe: false } };
+                return { ok: true };
+            },
         },
         scope
     );
@@ -2379,6 +2507,15 @@ export async function reviewMutuals(
             ],
             apply: (u, key) => setMutualEstado(csvPath, u, key),
             applyMany: (us, key) => setMutualEstadoMany(csvPath, us, key),
+            // Valid here = we still follow each other.
+            verify: async (ig) => {
+                const r = await ig.relationshipSnapshot();
+                if (r.iFollow === "no")
+                    return { ok: false, reason: "you no longer follow them", truth: { iFollowThem: false } };
+                if (r.theyFollowMe === "no")
+                    return { ok: false, reason: "they no longer follow you", truth: { followerOfMe: false } };
+                return { ok: true };
+            },
         },
         scope
     );

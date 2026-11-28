@@ -643,6 +643,36 @@ export class InstagramPage {
         return this.waitForButtonState(TEXT.following, timeoutMs);
     }
 
+    // A reliable-only snapshot of the relationship, read from the open profile,
+    // for the review consistency check. Each field is "yes"/"no" only when there
+    // is POSITIVE evidence; "unknown" when the page doesn't make it certain (so
+    // callers never "correct" a list on a weak reading):
+    //   iFollow      - do I follow them? (follow-button state)
+    //   theyFollowMe - do they follow me? ("Follow back" label, or the chip)
+    async relationshipSnapshot(): Promise<{
+        iFollow: "yes" | "no" | "unknown";
+        theyFollowMe: "yes" | "no" | "unknown";
+    }> {
+        const state = await this.waitForFollowState();
+        const iFollow =
+            state === "following" ? "yes" : state === "not-following" ? "no" : "unknown";
+        const label = await this.followButtonLabel();
+
+        let theyFollowMe: "yes" | "no" | "unknown" = "unknown";
+        if (TEXT.followsBack.test(label)) {
+            // "Follow back" only shows when they already follow me.
+            theyFollowMe = "yes";
+        } else if (iFollow === "no" && TEXT.notFollowing.test(label)) {
+            // A plain "Follow" (not "Follow back") means they do NOT follow me.
+            theyFollowMe = "no";
+        } else if (iFollow === "yes") {
+            // When I follow them the button can't tell; use the "Follows you"
+            // chip. Its absence is inconclusive, so only "yes" is definite.
+            theyFollowMe = (await this.followsYou()) ? "yes" : "unknown";
+        }
+        return { iFollow, theyFollowMe };
+    }
+
     // ---------------------------------------------------------- remove follower
 
     // True when this profile shows the "Follows you" / "Te sigue" chip, i.e. the
