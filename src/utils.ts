@@ -2644,11 +2644,14 @@ function injectBar(arg: {
         counter.textContent = arg.index + 1 + " / " + arg.total;
         panel.appendChild(counter);
 
-        for (const a of arg.actions) {
-            const b = solidBtn(a.label, a.color);
+        arg.actions.forEach((a, idx) => {
+            // Prefix each choice with the key that triggers it: arrows for the
+            // first two, the number key for any beyond (e.g. mutuals' 3rd).
+            const key = idx === 0 ? "←" : idx === 1 ? "→" : String(idx + 1);
+            const b = solidBtn(key + "  " + a.label, a.color);
             b.addEventListener("click", () => call(a.key));
             panel.appendChild(b);
-        }
+        });
 
         const divider = document.createElement("span");
         divider.setAttribute(
