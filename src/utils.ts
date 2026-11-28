@@ -29,6 +29,12 @@ const PROGRESS_FOLLOW_FILE = "review_progress_follow.txt";
 // at, so true/false alone can't tell "reviewed -> act" from "new, untouched".
 const REVIEWED_UNFOLLOW_FILE = "reviewed_unfollow.txt";
 const REVIEWED_FOLLOW_FILE = "reviewed_follow.txt";
+const REVIEWED_REMOVE_FILE = "reviewed_remove.txt";
+
+// Remove-as-follower flow files. REMOVE_PICKS_FILE holds the followers you chose
+// to remove (the non-default decision, since here a follower defaults to KEEP).
+const REMOVE_PICKS_FILE = "remove_followers_picks.txt";
+const PROGRESS_REMOVE_FILE = "review_progress_remove.txt";
 
 // ---------------------------------------------------------------------------
 //  Scraping: followers / following / unfollowers
@@ -176,8 +182,10 @@ const SNAPSHOT_FILES = [
     "following.txt",
     "unfollowers.csv",
     "to_follow.csv",
+    "remove_followers.csv",
     KEEP_FILE,
     SKIP_FILE,
+    REMOVE_PICKS_FILE,
 ];
 
 // Append-only log of decisions (kept / skipped) that a regeneration pruned, so
@@ -450,6 +458,13 @@ interface CandidateSpec {
         following: Set<string>,
         followers: Set<string>
     ) => boolean;
+    // What a FRESH candidate defaults to. true (default) = "act on it" (marcado
+    // true), with the decision file holding the exceptions you chose NOT to act
+    // on (keeps/skips) - fits "unfollow everyone who doesn't follow back". false
+    // = "leave it" (marcado false), with the decision file holding the ones you
+    // DID pick to act on - fits "remove followers", where acting on all of them
+    // by default would be absurd (and dangerous on an un-reviewed run).
+    defaultAct?: boolean;
 }
 
 // `prune` controls whether stale decisions (keeps/skips that are no longer
@@ -477,10 +492,10 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
 
     const prev = readCsvUsernames(csvPath);
 
-    // Seed/merge the decision file from any existing "false" rows so previous
-    // decisions (including ones made before this file existed) survive. Existing
-    // decisions keep their recorded date; ones recovered only from the CSV get an
-    // UNKNOWN date ("") so they're treated as oldest and reviewed first.
+    // The decision file holds the rows whose flag is the NON-default one, so they
+    // survive a rebuild. With defaultAct=true that's the "false" rows (keeps);
+    // with defaultAct=false that's the "true" rows (the ones picked to act on).
+    const defaultAct = spec.defaultAct ?? true;
     const decided = readDecisions(spec.decisionFile);
     if (fs.existsSync(csvPath)) {
         for (const line of fs
@@ -489,8 +504,11 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
             .filter(Boolean)
             .slice(1)) {
             const cols = line.split(";");
-            const isFalse = (cols[0]?.trim().toLowerCase() ?? "") !== "true";
-            if (cols[1] && isFalse && !decided.has(cols[1])) decided.set(cols[1], "");
+            const isTrue = (cols[0]?.trim().toLowerCase() ?? "") === "true";
+            // Seed the decision file from rows carrying the non-default flag.
+            const carriesDecision = defaultAct ? !isTrue : isTrue;
+            if (cols[1] && carriesDecision && !decided.has(cols[1]))
+                decided.set(cols[1], "");
         }
     }
 
@@ -513,11 +531,13 @@ function regenerateCandidates(spec: CandidateSpec, prune = true): number {
     logRemovedDecisions(spec.decisionFile, prunedDecisions);
     writeDecisions(spec.decisionFile, decided);
 
-    // Rebuild the CSV fresh: false if the user is in the decision file, else true.
-    const rows = candidates.map(
-        (u) =>
-            `${decided.has(u) ? "false" : "true"};${u};https://www.instagram.com/${u}/`
-    );
+    // Rebuild the CSV fresh. A user in the decision file carries the non-default
+    // flag; everyone else gets the default. (defaultAct=true: decided => false;
+    // defaultAct=false: decided => true.)
+    const rows = candidates.map((u) => {
+        const flag = decided.has(u) ? !defaultAct : defaultAct;
+        return `${flag ? "true" : "false"};${u};https://www.instagram.com/${u}/`;
+    });
     fs.writeFileSync(
         csvPath,
         "marcado;usuario;url\n" + (rows.length ? rows.join("\n") + "\n" : ""),
@@ -812,6 +832,7 @@ export async function scrapeUntilStable(
             logger.info("Update finished - refreshing your lists...");
             await getUnfollowers(true);
             await getToFollow(true);
+            await getRemoveFollowerCandidates(true);
             backupSnapshot(true);
             logger.info("Your lists are up to date.");
         }
@@ -854,6 +875,30 @@ export async function getToFollow(prune = true): Promise<number> {
     );
 }
 
+// Candidate list for "remove as follower" = ALL your current followers. Unlike
+// the unfollow/to-follow lists, a fresh follower defaults to KEEP (marcado
+// false): removing is the exception you pick during review, so an un-reviewed
+// run never removes anyone. The picks survive a rebuild via REMOVE_PICKS_FILE.
+export async function getRemoveFollowerCandidates(prune = true): Promise<number> {
+    return regenerateCandidates(
+        {
+            csvFile: "remove_followers.csv",
+            decisionFile: REMOVE_PICKS_FILE,
+            listName: "followers",
+            choiceName: "remove",
+            compute: (_following, followers) => [...followers],
+            // Never auto-prune a remove-pick: the only "resolved" signal would be
+            // "no longer a follower", which is absence from a lossy scrape - the
+            // exact thing the project refuses to treat as proof. A departed
+            // follower simply stops being a candidate row; the pick is cleaned up
+            // when the removal actually runs. So pruning here is a no-op.
+            isResolved: () => false,
+            defaultAct: false,
+        },
+        prune
+    );
+}
+
 // ---------------------------------------------------------------------------
 //  Rate limiting: pacing, calendar-day cap and action-block back-off
 // ---------------------------------------------------------------------------
@@ -864,6 +909,7 @@ const HOUR_MS = 60 * 60 * 1000;
 // effect). Used to enforce the daily cap across restarts. *.log git-ignored.
 const UNFOLLOW_HISTORY_FILE = "unfollow_history.log";
 const FOLLOW_HISTORY_FILE = "follow_history.log";
+const REMOVE_HISTORY_FILE = "remove_history.log";
 
 // When Instagram action-blocks us, wait this long (+/- jitter) before retrying
 // the same account, up to this many times (~ covers a multi-hour/day block).
@@ -1188,6 +1234,155 @@ export async function unfollow(page: Page) {
 }
 
 // ---------------------------------------------------------------------------
+//  Bulk remove-follower (make accounts stop following you)
+// ---------------------------------------------------------------------------
+
+// Outcome of trying to remove one follower (see InstagramPage.removeFollower).
+type RemoveResult =
+    | "removed"
+    | "unavailable"
+    | "action-blocked"
+    | "control-not-found"
+    | "failed";
+
+async function removeFollowerUser(
+    userName: string,
+    ig: InstagramPage
+): Promise<RemoveResult> {
+    logger.info(`Removing follower ${userName}...`);
+    await ig.openProfile(userName);
+    if (await ig.isActionBlocked()) return "action-blocked";
+    if (await ig.isProfileUnavailable()) {
+        logger.warn(`${userName}: profile not available - skipping.`);
+        return "unavailable";
+    }
+    try {
+        return await ig.removeFollower();
+    } catch (err) {
+        if (await ig.isActionBlocked()) return "action-blocked";
+        throw err;
+    }
+}
+
+export async function runRemoveFollowers(page: Page) {
+    const ig = new InstagramPage(page);
+    const csvPath = path.resolve("data", "remove_followers.csv");
+    if (!fs.existsSync(csvPath)) {
+        logger.error(
+            'You don\'t have a followers list yet. Build it from "Update my lists" first.'
+        );
+        return;
+    }
+
+    const lines = fs
+        .readFileSync(csvPath, "utf-8")
+        .split(/\r?\n/)
+        .filter(Boolean);
+    const usersToRemove = lines
+        .slice(1)
+        .map((l) => l.split(";"))
+        .filter((c) => (c[0]?.trim().toLowerCase() ?? "") === "true" && c[1])
+        .map((c) => c[1] as string);
+    if (usersToRemove.length === 0) {
+        logger.error(
+            'No followers are marked to remove. Pick some in "Review" first.'
+        );
+        return;
+    }
+    logger.info(`${usersToRemove.length} follower(s) marked to remove.`);
+    logger.info(
+        `Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective removals only).`
+    );
+
+    const removeFromCsv = (user: string) => {
+        const cur = fs
+            .readFileSync(csvPath, "utf-8")
+            .split(/\r?\n/)
+            .filter(Boolean);
+        const [curHeader, ...curData] = cur;
+        const updated = curData.filter((row) => row.split(";")[1] !== user);
+        fs.writeFileSync(
+            csvPath,
+            [curHeader, ...updated].join("\n") + "\n",
+            "utf-8"
+        );
+    };
+
+    let blockSleeps = 0;
+    let i = 0;
+    while (i < usersToRemove.length) {
+        let waitMs: number;
+        while (
+            (waitMs = msUntilDailyCapResets(REMOVE_HISTORY_FILE, MAX_PER_DAY)) > 0
+        ) {
+            await longSleep(
+                page,
+                waitMs,
+                `Daily cap of ${MAX_PER_DAY} effective removals reached; resuming at ${RESET_LABEL}.`
+            );
+        }
+
+        const user = usersToRemove[i] as string;
+        let result: RemoveResult;
+        try {
+            result = await removeFollowerUser(user, ig);
+        } catch (err) {
+            logger.error(
+                `${user}: unexpected error (${
+                    (err as Error).message.split("\n")[0]
+                }) - keeping for retry, continuing.`
+            );
+            result = "failed";
+        }
+
+        if (result === "action-blocked") {
+            blockSleeps++;
+            if (blockSleeps > MAX_BLOCK_SLEEPS) {
+                logger.error(
+                    `Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits - stopping. Check the account manually before retrying.`
+                );
+                break;
+            }
+            await longSleep(
+                page,
+                withJitter(BLOCK_BACKOFF_MS),
+                `Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
+            );
+            continue;
+        }
+        blockSleeps = 0;
+
+        if (result === "control-not-found") {
+            logger.warn(
+                `${user}: couldn't find Instagram's "Remove follower" control - keeping to retry. If this keeps happening, the selector needs updating (tell me).`
+            );
+        }
+
+        // Keep "failed"/"control-not-found" to retry; drop resolved ones.
+        if (result === "removed" || result === "unavailable") removeFromCsv(user);
+        if (result === "removed") {
+            // Clear the pick too, so a later list rebuild won't re-add the row.
+            setDecision(REMOVE_PICKS_FILE, user, false);
+            recordAction(REMOVE_HISTORY_FILE);
+        }
+
+        logger.info(`Done with ${user} (${result}).`);
+        i++;
+
+        // Pace only after an effective removal; skips cost nothing.
+        if (result === "removed") {
+            const sleepMs = getRandomSleepMs();
+            if (sleepMs > 0) {
+                logger.info(`Waiting ${(sleepMs / 60000).toFixed(2)} minutes...`);
+                await page.waitForTimeout(sleepMs);
+            }
+        }
+    }
+
+    logger.info("Remove-follower process finished.");
+}
+
+// ---------------------------------------------------------------------------
 //  Bulk follow (opposite of bulk unfollow)
 // ---------------------------------------------------------------------------
 
@@ -1413,7 +1608,8 @@ function getUsersByScope(
     csvPath: string,
     scope: ReviewScope,
     decisionFile?: string,
-    reviewedFile?: string
+    reviewedFile?: string,
+    extraFilter?: (username: string) => boolean
 ): string[] {
     // For the "unreviewed" scope, the set of already-decided accounts comes from
     // the ledger (read once here, not per row).
@@ -1437,7 +1633,8 @@ function getUsersByScope(
             if (scope === "unreviewed") return !(reviewed?.has(c[1]) ?? false);
             return true; // "all"
         })
-        .map((c) => c[1] as string);
+        .map((c) => c[1] as string)
+        .filter((u) => (extraFilter ? extraFilter(u) : true));
 
     if (scope === "unmarked" && decisionFile) {
         const dates = readDecisions(decisionFile); // username -> ISO date ("" unknown)
@@ -1463,7 +1660,8 @@ function updateMarcado(
     username: string,
     mark: boolean,
     decisionFile: string,
-    reviewedFile?: string
+    reviewedFile?: string,
+    decisionHoldsAct = false
 ) {
     const lines = fs
         .readFileSync(csvPath, "utf-8")
@@ -1478,9 +1676,11 @@ function updateMarcado(
         });
         fs.writeFileSync(csvPath, [header, ...data].join("\n") + "\n", "utf-8");
     }
-    // mark=false means keep/skip: record it (stamping today as the last-reviewed
-    // date). mark=true means act on it: drop the decision.
-    setDecision(decisionFile, username, !mark);
+    // The decision file stores whichever flag is NOT the default, so the choice
+    // survives a rebuild. Legacy flows (decisionHoldsAct=false) store the keeps
+    // (mark=false); the remove flow (decisionHoldsAct=true) stores the picks to
+    // act on (mark=true). Stamps today's date as the last-reviewed time.
+    setDecision(decisionFile, username, decisionHoldsAct ? mark : !mark);
     // Either way, you DID review this account, so record it in the ledger (this
     // is what the "only not-yet-reviewed" scope filters on).
     if (reviewedFile) stampReviewed(reviewedFile, username);
@@ -1494,7 +1694,8 @@ function markMany(
     usernames: string[],
     mark: boolean,
     decisionFile: string,
-    reviewedFile?: string
+    reviewedFile?: string,
+    decisionHoldsAct = false
 ) {
     if (usernames.length === 0) return;
     const target = new Set(usernames);
@@ -1511,11 +1712,13 @@ function markMany(
         });
         fs.writeFileSync(csvPath, [header, ...data].join("\n") + "\n", "utf-8");
     }
+    // Present-in-decision-file follows the same rule as updateMarcado.
+    const present = decisionHoldsAct ? mark : !mark;
     const decided = readDecisions(decisionFile);
     const now = new Date().toISOString();
     for (const u of usernames) {
-        if (mark) decided.delete(u);
-        else decided.set(u, now);
+        if (present) decided.set(u, now);
+        else decided.delete(u);
     }
     writeDecisions(decisionFile, decided);
     if (reviewedFile) stampReviewedMany(reviewedFile, usernames);
@@ -1545,6 +1748,7 @@ interface ReviewUI {
     actions: ReviewAction[]; // the choices (2 for unfollow/follow, 3 for mutuals)
     apply: (username: string, key: string) => void; // persist ONE decision
     applyMany: (usernames: string[], key: string) => void; // persist a bulk decision
+    extraFilter?: ((username: string) => boolean) | undefined; // extra subset filter (e.g. fans only)
 }
 
 // Tinder-style review shared by the unfollow and follow flows. "yes" marks the
@@ -1561,7 +1765,8 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
         csvPath,
         scope,
         ui.decisionFile,
-        ui.reviewedFile
+        ui.reviewedFile,
+        ui.extraFilter
     );
     if (users.length === 0) {
         logger.info(ui.emptyMsg);
@@ -1809,6 +2014,63 @@ export async function reviewToFollow(
                 updateMarcado(csvPath, u, key === "yes", SKIP_FILE, REVIEWED_FOLLOW_FILE),
             applyMany: (us, key) =>
                 markMany(csvPath, us, key === "yes", SKIP_FILE, REVIEWED_FOLLOW_FILE),
+        },
+        scope
+    );
+}
+
+// Which followers the remove review walks through:
+//   "all"  -> every follower
+//   "fans" -> followers you don't follow back (followers - following)
+//   "skip" -> the accounts you marked "skip" in the follow-back review
+export type RemoveGroup = "all" | "fans" | "skip";
+
+// Review your followers and pick who to remove (make them stop following you).
+// Here "Remove" marks the pick (marcado true) and "Keep" leaves them; the
+// default is Keep, so nothing is removed unless you pick it. `group` narrows the
+// candidates; `scope` is the usual decision filter (pending / kept / unreviewed
+// / all).
+export async function reviewRemoveFollowers(
+    page: Page,
+    group: RemoveGroup = "all",
+    scope: ReviewScope = "unreviewed"
+) {
+    const csvPath = path.resolve("data", "remove_followers.csv");
+    const following = readUserSet("following.txt");
+    const skip = new Set(readDecisions(SKIP_FILE).keys());
+    const extraFilter =
+        group === "fans"
+            ? (u: string) => !following.has(u)
+            : group === "skip"
+            ? (u: string) => skip.has(u)
+            : undefined; // "all"
+    const groupLabel =
+        group === "fans"
+            ? "fans (followers you don't follow back)"
+            : group === "skip"
+            ? "your skip list"
+            : "all followers";
+
+    await reviewList(
+        page,
+        {
+            csvFile: "remove_followers.csv",
+            reviewedFile: REVIEWED_REMOVE_FILE,
+            progressFile: PROGRESS_REMOVE_FILE,
+            missingMsg:
+                'You don\'t have a followers list yet. Build it from "Update my lists" first.',
+            emptyMsg: `No accounts to review (${groupLabel}).`,
+            heading: `Remove follower / Keep - ${groupLabel}`,
+            actions: [
+                { key: "yes", label: "Remove", color: "#e0245e", log: "Remove follower" },
+                { key: "no", label: "Keep", color: "#17bf63", log: "Keep follower" },
+            ],
+            // decisionHoldsAct = true: the picks file stores the ones to remove.
+            apply: (u, key) =>
+                updateMarcado(csvPath, u, key === "yes", REMOVE_PICKS_FILE, REVIEWED_REMOVE_FILE, true),
+            applyMany: (us, key) =>
+                markMany(csvPath, us, key === "yes", REMOVE_PICKS_FILE, REVIEWED_REMOVE_FILE, true),
+            extraFilter,
         },
         scope
     );
