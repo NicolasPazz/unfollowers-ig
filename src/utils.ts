@@ -999,6 +999,60 @@ export async function getMutuals(prune = true): Promise<number> {
     return added;
 }
 
+// A browser-free snapshot of every list's counts, read straight from the files,
+// for the menu "Summary" option. Returns display lines; main.ts prints them.
+export function summaryLines(): string[] {
+    const readRows = (file: string): string[][] | null => {
+        const p = path.resolve("data", file);
+        if (!fs.existsSync(p)) return null;
+        return fs
+            .readFileSync(p, "utf-8")
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .slice(1)
+            .map((l) => l.split(";"));
+    };
+    const col0 = (rows: string[][], value: string) =>
+        rows.filter((c) => (c[0] ?? "").trim().toLowerCase() === value).length;
+
+    const lines: string[] = [];
+    lines.push(
+        `Followers: ${readUserSet(FOLLOWERS_FILE).size}   Following: ${
+            readUserSet(FOLLOWING_FILE).size
+        }`
+    );
+
+    const unf = readRows(UNFOLLOWERS_CSV);
+    lines.push(
+        unf
+            ? `To unfollow:     ${col0(unf, "true")} pending, ${col0(unf, "false")} kept  (of ${unf.length})`
+            : "To unfollow:     (not built yet - run \"Update my lists\")"
+    );
+
+    const tof = readRows(TO_FOLLOW_CSV);
+    lines.push(
+        tof
+            ? `To follow back:  ${col0(tof, "true")} pending, ${col0(tof, "false")} skipped  (of ${tof.length})`
+            : "To follow back:  (not built yet)"
+    );
+
+    const rem = readRows(REMOVE_CSV);
+    lines.push(
+        rem
+            ? `Remove follower: ${col0(rem, "true")} picked  (of ${rem.length} followers)`
+            : "Remove follower: (not built yet)"
+    );
+
+    const mut = readRows(MUTUALS_CSV);
+    lines.push(
+        mut
+            ? `Mutuals:         ${mut.length} total - ${col0(mut, "unfollow")} unfollow, ${col0(mut, "cut")} cut, ${mut.length - col0(mut, "unfollow") - col0(mut, "cut")} leave`
+            : "Mutuals:         (not built yet)"
+    );
+
+    return lines;
+}
+
 // Persist a mutuals choice: estado in the CSV, the decisions file and the
 // reviewed ledger. estado "none" clears the pick; "unfollow"/"cut" set it.
 function setMutualEstado(csvPath: string, username: string, estado: string) {

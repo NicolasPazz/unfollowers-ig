@@ -23,6 +23,7 @@ import {
     reviewMutuals,
     runMutuals,
     recoverBackups,
+    summaryLines,
     type ReviewScope,
     type RemoveGroup,
 } from "./utils.ts";
@@ -91,6 +92,7 @@ type Action =
     | { kind: "runRemove" }
     | { kind: "reviewMutuals"; scope: ReviewScope }
     | { kind: "runMutuals" }
+    | { kind: "summary" }
     | { kind: "exit" };
 
 function title(text: string): void {
@@ -128,9 +130,13 @@ async function mainMenu(): Promise<Action> {
   4) Mutuals (we follow each other)
      Unfollow them, or cut the tie both ways.
 
+  5) Summary
+     How many accounts are in each list right now (no browser).
+
   0) Exit`);
-        const c = await choose("Choose (0-4):", ["0", "1", "2", "3", "4"]);
+        const c = await choose("Choose (0-5):", ["0", "1", "2", "3", "4", "5"]);
         if (c === "0") return { kind: "exit" };
+        if (c === "5") return { kind: "summary" };
         const action =
             c === "1"
                 ? await updateMenu()
@@ -377,6 +383,7 @@ function needsBrowser(action: Action): boolean {
         action.kind !== "rebuildToFollow" &&
         action.kind !== "rebuildRemove" &&
         action.kind !== "rebuildMutuals" &&
+        action.kind !== "summary" &&
         action.kind !== "exit"
     );
 }
@@ -420,6 +427,10 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
             return reviewMutuals(page as Page, action.scope);
         case "runMutuals":
             return runMutuals(page as Page);
+        case "summary":
+            title("Your lists at a glance");
+            for (const line of summaryLines()) console.log(`  ${line}`);
+            return;
     }
 }
 
