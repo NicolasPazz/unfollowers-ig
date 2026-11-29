@@ -81,6 +81,12 @@ export const TEXT = {
     // "Solicitado" or "Pendiente" (ES) / "Requested" or "Pending" (EN) depending
     // on the UI variant - all mean the request is in and must count as following.
     following: /^(siguiendo|following|solicitado|requested|pendiente|pending)/i,
+    // Just the PENDING follow-request state (a private account you asked to
+    // follow that hasn't accepted). It counts as "following" above, but clicking
+    // it cancels the request rather than opening the unfollow dialog - so the
+    // unfollow flow detects this and skips instead of hanging on a dialog that
+    // never appears.
+    requested: /^(solicitado|pendiente|requested|pending)/i,
     notFollowing: /^(seguir|follow)/i,
     // The follow button offers to follow them BACK, which only appears when THEY
     // already follow you. Distinguishes "Seguir también"/"Follow back" (they

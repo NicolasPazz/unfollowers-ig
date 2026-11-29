@@ -1180,6 +1180,7 @@ type UnfollowResult =
     | "already-not-following"
     | "unavailable"
     | "action-blocked"
+    | "pending" // a private account with a still-pending follow request
     | "failed";
 
 async function unfollowUser(
@@ -1224,6 +1225,16 @@ async function unfollowUser(
             `${userName}: follow-button state unreadable - keeping to retry later.`
         );
         return "failed";
+    }
+    // state === "following", but it may be a PENDING request to a private
+    // account (the button reads "Pendiente"/"Requested"). Clicking that cancels
+    // the request instead of opening the unfollow dialog, so skip it cleanly
+    // rather than hang waiting for a confirm that never shows.
+    if (await ig.isRequestPending()) {
+        logger.warn(
+            `${userName}: your follow request is still pending (private account) - skipping.`
+        );
+        return "pending";
     }
 
     try {

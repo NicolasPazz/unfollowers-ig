@@ -562,6 +562,13 @@ export class InstagramPage {
         }
     }
 
+    // True when the follow button shows a PENDING request (private account you
+    // asked to follow, not yet accepted). Clicking it cancels the request - it
+    // does NOT open the unfollow dialog - so the unfollow flow skips these.
+    async isRequestPending(): Promise<boolean> {
+        return TEXT.requested.test(await this.followButtonLabel());
+    }
+
     // True when you currently follow this account (button says Following /
     // Siguiendo / Requested). Used as the pre-check before unfollowing, so a
     // stale CSV never makes us act on someone we don't actually follow.
