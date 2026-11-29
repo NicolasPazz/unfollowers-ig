@@ -585,7 +585,7 @@ export class InstagramPage {
     // Returns the settled state, or "unknown" if it never became readable
     // within timeoutMs - callers must NOT assume anything from "unknown".
     async waitForFollowState(
-        timeoutMs = TIMING.followStateTimeoutMs
+        timeoutMs: number = TIMING.followStateTimeoutMs
     ): Promise<"following" | "not-following" | "unknown"> {
         const deadline = Date.now() + timeoutMs;
         for (;;) {
@@ -657,7 +657,7 @@ export class InstagramPage {
     //   iFollow      - do I follow them? (follow-button state)
     //   theyFollowMe - do they follow me? ("Follow back" label, or the chip)
     async relationshipSnapshot(
-        timeoutMs = TIMING.followStateTimeoutMs
+        timeoutMs: number = TIMING.followStateTimeoutMs
     ): Promise<{
         iFollow: "yes" | "no" | "unknown";
         theyFollowMe: "yes" | "no" | "unknown";
