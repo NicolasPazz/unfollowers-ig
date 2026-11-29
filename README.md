@@ -47,9 +47,11 @@ STOP_USERNAME=NULL                     # optional: stop a run at this user (NULL
 ```
 
 Only `IG_USERNAME` is required (the app throws on startup if it's missing).
-`MAX_PER_HOUR` / `MAX_PER_DAY` apply to **every** bulk action — each action type
-(unfollow, follow, remove) is paced and capped **independently**, counting only
-actions that **actually took effect**. The daily cap resets at the local
+`MAX_PER_HOUR` / `MAX_PER_DAY` apply to **every** bulk action, counting only
+actions that **actually took effect**. Pacing is per action; the daily cap is
+**account-wide** — the combined total of unfollows + follows + removes in a day
+is what's compared to `MAX_PER_DAY` (Instagram's write limits are per-account,
+so three separate caps would be too aggressive). The daily cap resets at the local
 `DAILY_RESET_HOUR` (default `0` = midnight); set it to e.g. `14` so the "day"
 runs 14:00→14:00 and you can hibernate the PC overnight without the cap resetting
 while the program is asleep. When the cap is hit the run **sleeps** (parked on
@@ -84,6 +86,7 @@ This opens an interactive menu, grouped by **who** the accounts are:
 2) People I follow           → Unfollow the ones who don't follow me back.
 3) People who follow me       → Follow them back, or remove them as a follower.
 4) Mutuals (we follow each other) → Unfollow, or cut the tie both ways.
+5) Summary                   How many accounts are in each list (no browser).
 0) Exit
 ```
 
