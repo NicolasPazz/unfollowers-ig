@@ -65,6 +65,7 @@ export const TIMING = {
 
     // Review
     reviewPreloadAhead: 3, // profiles preloaded ahead (in background tabs)
+    reviewVerifyTimeoutMs: 6000, // how long the open-profile consistency check waits for the button state (shorter than a real action, so a slow/unreadable profile doesn't stall the review)
 } as const;
 
 // ---------------------------------------------------------------------------

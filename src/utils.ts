@@ -2484,7 +2484,7 @@ export async function reviewUnfollowers(
                 markMany(csvPath, us, key === "yes", KEEP_FILE, REVIEWED_UNFOLLOW_FILE),
             // Valid here = I follow them AND they don't follow me back.
             verify: async (ig) => {
-                const r = await ig.relationshipSnapshot();
+                const r = await ig.relationshipSnapshot(TIMING.reviewVerifyTimeoutMs);
                 if (r.iFollow === "no")
                     return { ok: false, reason: "you no longer follow them", truth: { iFollowThem: false } };
                 if (r.theyFollowMe === "yes")
@@ -2524,7 +2524,7 @@ export async function reviewToFollow(
                 markMany(csvPath, us, key === "yes", SKIP_FILE, REVIEWED_FOLLOW_FILE),
             // Valid here = they follow me AND I don't follow them yet.
             verify: async (ig) => {
-                const r = await ig.relationshipSnapshot();
+                const r = await ig.relationshipSnapshot(TIMING.reviewVerifyTimeoutMs);
                 if (r.iFollow === "yes")
                     return { ok: false, reason: "you already follow them", truth: { iFollowThem: true } };
                 if (r.theyFollowMe === "no")
@@ -2590,7 +2590,7 @@ export async function reviewRemoveFollowers(
             extraFilter,
             // Valid here = they still follow me (there's something to remove).
             verify: async (ig) => {
-                const r = await ig.relationshipSnapshot();
+                const r = await ig.relationshipSnapshot(TIMING.reviewVerifyTimeoutMs);
                 if (r.theyFollowMe === "no")
                     return { ok: false, reason: "they no longer follow you", truth: { followerOfMe: false } };
                 return { ok: true };
@@ -2632,7 +2632,7 @@ export async function reviewMutuals(
             applyMany: (us, key) => setMutualEstadoMany(csvPath, us, key),
             // Valid here = we still follow each other.
             verify: async (ig) => {
-                const r = await ig.relationshipSnapshot();
+                const r = await ig.relationshipSnapshot(TIMING.reviewVerifyTimeoutMs);
                 if (r.iFollow === "no")
                     return { ok: false, reason: "you no longer follow them", truth: { iFollowThem: false } };
                 if (r.theyFollowMe === "no")

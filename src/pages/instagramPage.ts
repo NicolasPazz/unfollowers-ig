@@ -656,11 +656,13 @@ export class InstagramPage {
     // callers never "correct" a list on a weak reading):
     //   iFollow      - do I follow them? (follow-button state)
     //   theyFollowMe - do they follow me? ("Follow back" label, or the chip)
-    async relationshipSnapshot(): Promise<{
+    async relationshipSnapshot(
+        timeoutMs = TIMING.followStateTimeoutMs
+    ): Promise<{
         iFollow: "yes" | "no" | "unknown";
         theyFollowMe: "yes" | "no" | "unknown";
     }> {
-        const state = await this.waitForFollowState();
+        const state = await this.waitForFollowState(timeoutMs);
         const iFollow =
             state === "following" ? "yes" : state === "not-following" ? "no" : "unknown";
         const label = await this.followButtonLabel();
