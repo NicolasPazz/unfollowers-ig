@@ -560,10 +560,14 @@ export class InstagramPage {
     }
 
     // Opens the "likes" list of one of your posts (ref = "<kind>/<shortcode>",
-    // e.g. "p/DdCEmF3FZWj") by navigating straight to its /liked_by/ page, which
-    // renders the same virtualized modal as the followers list (a role="dialog"
-    // of rows, each with a /username/ link). Reuses the followers-list scroll
-    // machinery, so extractListUsernames() returns the likers afterward.
+    // e.g. "p/DdCEmF3FZWj") by navigating straight to its /liked_by/ page.
+    //
+    // IMPORTANT: navigating directly to /liked_by/ renders the likers as a FULL
+    // PAGE inside <main> - NOT a role="dialog" modal like the followers list. The
+    // rows are the same virtualized `div.x1qnrgzn` wrappers, but the scrollable
+    // element is a plain <div> in the page (or the window), not inside a dialog.
+    // So this uses likers-specific scroll/collect that search the whole document,
+    // not the dialog-scoped followers helpers. Call extractLikerUsernames() after.
     //
     // Returns whether the list scrolled to a clean bottom. A post with ZERO likes
     // (no rows ever appear) is a normal result, not an error: it returns true with
@@ -595,10 +599,10 @@ export class InstagramPage {
                     waitUntil: "domcontentloaded",
                 })
                 .catch(() => {});
-            // Wait for the modal's first rows. A post with no likes never shows
-            // any, so this is allowed to time out (handled as "empty" below).
+            // Wait for the first likers rows. A post with no likes never shows any,
+            // so this is allowed to time out (handled as "empty" below).
             await this.page
-                .waitForSelector(SELECTORS.listUsernameLinks, {
+                .waitForSelector(SELECTORS.likersRow, {
                     timeout: TIMING.listWaitMs,
                 })
                 .catch(() => {});
@@ -606,22 +610,15 @@ export class InstagramPage {
 
             if (rateLimitedUrl) throw rateLimit();
 
-            // No rows at all: a zero-like post (or the dialog didn't open). Treat
-            // as an empty likers set - reset the accumulator so extract returns [].
-            const hasRows =
-                (await this.page.$$(SELECTORS.listUsernameLinks)).length > 0;
+            // No rows at all: a zero-like post (or the page didn't render the
+            // list). Treat as an empty likers set - reset the accumulator.
+            const hasRows = (await this.page.$$(SELECTORS.likersRow)).length > 0;
             if (!hasRows) {
                 this.scrolledUsernames = new Set<string>();
                 return true;
             }
 
-            if (await this.isSuggestionsFallback()) {
-                throw new RateLimitError(
-                    "The likes list opened as 'Suggestions for you' (no real results) - Instagram's rate-limit fallback. Wait a few hours before trying again."
-                );
-            }
-
-            const complete = await this.scrollListToBottom();
+            const complete = await this.scrollLikersToBottom();
             if (rateLimitedUrl) throw rateLimit();
             return complete;
         } catch (err) {
@@ -632,6 +629,138 @@ export class InstagramPage {
         } finally {
             this.page.off("response", onResponse);
         }
+    }
+
+    // In-page: the hrefs of the likers rows currently in the DOM. Like
+    // collectRowHrefs but NOT scoped to a dialog (the full-page likes list lives
+    // under <main>), and it filters out suggestion rows the same way.
+    private async collectLikerHrefs(): Promise<string[]> {
+        return this.page.evaluate(
+            ({ rowSel, linkSel, suggestionSrc }) => {
+                const suggestionRe = new RegExp(suggestionSrc, "i");
+                const collect = (root: Element) =>
+                    Array.from(root.querySelectorAll<HTMLAnchorElement>(linkSel))
+                        .map((a) => a.getAttribute("href") || "")
+                        .filter(Boolean);
+                const rows = Array.from(
+                    document.querySelectorAll<HTMLElement>(rowSel)
+                );
+                const out: string[] = [];
+                for (const row of rows) {
+                    if (suggestionRe.test(row.innerText || "")) continue;
+                    out.push(...collect(row));
+                }
+                return out;
+            },
+            {
+                rowSel: SELECTORS.likersRow,
+                linkSel: SELECTORS.listRowLink,
+                suggestionSrc: TEXT.suggestionRow.source,
+            }
+        );
+    }
+
+    // Returns every liker captured from the open full-page likes list: the union
+    // of what was captured while scrolling plus a final read of the DOM.
+    async extractLikerUsernames(): Promise<string[]> {
+        this.addHrefsToSet(await this.collectLikerHrefs(), this.scrolledUsernames);
+        return Array.from(this.scrolledUsernames);
+    }
+
+    // Like scrollListToBottom, but for the FULL-PAGE likes list: it finds the
+    // scrollable element anywhere in the document (the followers version only
+    // looks inside a role="dialog"), and falls back to scrolling the window when
+    // there is no inner scroller. Captures rows on every step (the list is
+    // virtualized - old rows are dropped as you scroll) into scrolledUsernames.
+    private async scrollLikersToBottom(): Promise<boolean> {
+        this.scrolledUsernames = new Set<string>();
+
+        // Scrolls the page's real scrollable element (or the window) to the
+        // bottom and reports whether it is actually at the bottom. `jiggle` nudges
+        // up a bit then down to re-trigger Instagram's lazy loading when stalled.
+        const scrollStep = (jiggle: boolean) =>
+            this.page.evaluate((jig: boolean) => {
+                const scrollers = Array.from(
+                    document.querySelectorAll<HTMLElement>("*")
+                ).filter((el) => {
+                    const oy = getComputedStyle(el).overflowY;
+                    return (
+                        (oy === "auto" || oy === "scroll") &&
+                        el.scrollHeight > el.clientHeight + 50
+                    );
+                });
+                const s = scrollers.sort(
+                    (a, b) => b.scrollHeight - a.scrollHeight
+                )[0];
+                if (s) {
+                    if (jig) s.scrollTop = Math.max(0, s.scrollTop - 800);
+                    else s.scrollTop = s.scrollHeight;
+                    return s.scrollTop + s.clientHeight >= s.scrollHeight - 5;
+                }
+                // No inner scroller: the page itself scrolls (window).
+                const doc = document.scrollingElement || document.documentElement;
+                if (jig)
+                    window.scrollTo(0, Math.max(0, doc.scrollTop - 800));
+                else window.scrollTo(0, doc.scrollHeight);
+                return (
+                    window.innerHeight + doc.scrollTop >= doc.scrollHeight - 5
+                );
+            }, jiggle);
+
+        let lastCount = -1;
+        let stableRounds = 0;
+        let noProgressRounds = 0;
+        let sinceJiggle = 0;
+        const REQUIRED_STABLE = TIMING.scrollStableRounds;
+        const STALL_LIMIT = TIMING.scrollStallRounds;
+
+        for (let i = 0; i < TIMING.scrollMaxRounds; i++) {
+            sinceJiggle++;
+            const didJiggle = noProgressRounds > 0 && sinceJiggle >= 3;
+            if (didJiggle) {
+                await scrollStep(true);
+                await this.page.waitForTimeout(TIMING.scrollJiggleMs);
+                sinceJiggle = 0;
+            }
+            const atBottom = await scrollStep(false);
+            await this.page.waitForTimeout(TIMING.scrollStepMs);
+
+            this.addHrefsToSet(
+                await this.collectLikerHrefs(),
+                this.scrolledUsernames
+            );
+
+            const loading =
+                (await this.page.$$(SELECTORS.loadingSpinner)).length > 0;
+            const captured = this.scrolledUsernames.size;
+            if (captured !== lastCount) {
+                lastCount = captured;
+                stableRounds = 0;
+                noProgressRounds = 0;
+                continue;
+            }
+            if (loading || !atBottom) {
+                stableRounds = 0;
+                if (didJiggle) continue;
+                noProgressRounds++;
+                if (noProgressRounds >= STALL_LIMIT) {
+                    logger.info(
+                        `Likes list stopped loading new accounts (captured ${captured}); moving on.`
+                    );
+                    await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
+                    return false;
+                }
+                continue;
+            }
+            noProgressRounds = 0;
+            stableRounds++;
+            if (stableRounds >= REQUIRED_STABLE) {
+                await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
+                return true;
+            }
+        }
+        logger.warn("Likes-list scroll safety limit reached; continuing.");
+        return false;
     }
 
     // -------------------------------------------------------------- unfollow

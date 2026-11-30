@@ -1059,7 +1059,7 @@ export async function getLikers(page: Page, username: string): Promise<number> {
     try {
         for (const ref of refs) {
             await ig.openLikersModal(ref);
-            for (const u of await ig.extractListUsernames()) likers.add(u);
+            for (const u of await ig.extractLikerUsernames()) likers.add(u);
             done++;
             if (done % 5 === 0 || done === refs.length) {
                 logger.info(

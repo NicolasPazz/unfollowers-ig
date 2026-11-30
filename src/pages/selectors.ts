@@ -72,6 +72,12 @@ export const SELECTORS = {
     // "Remove follower" item by its text - see TEXT.removeFollower).
     menuItem: 'div[role="dialog"] [role="button"], div[role="dialog"] button',
 
+    // A row in the post "likes" list. Navigating straight to /p/<code>/liked_by/
+    // renders the likers as a FULL PAGE inside <main> (not a role="dialog" modal
+    // like the followers list), so this is NOT scoped to a dialog. Same row class
+    // as the followers modal, matched under either container.
+    likersRow: 'main div.x1qnrgzn, div[role="dialog"] div.x1qnrgzn',
+
     // Links to your own posts/reels in the profile grid (ghost detection reads
     // these to enumerate every post, then scrapes each post's likers). Each grid
     // cell is an <a href="/<user>/p/<code>/"> or ".../reel/<code>/"; we read the
