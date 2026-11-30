@@ -9,6 +9,7 @@ import { RateLimitError } from "./pages/instagramPage.ts";
 import {
     getFollowers,
     getFollowing,
+    getLikers,
     getUnfollowers,
     scrapeUntilStable,
     unfollow,
@@ -80,6 +81,7 @@ type Action =
     | { kind: "fullRefresh" }
     | { kind: "getFollowers" }
     | { kind: "getFollowing" }
+    | { kind: "getLikers" }
     | { kind: "rebuildUnfollowers" }
     | { kind: "rebuildToFollow" }
     | { kind: "rebuildRemove" }
@@ -90,7 +92,7 @@ type Action =
     | { kind: "runFollow" }
     | { kind: "reviewRemove"; group: RemoveGroup; scope: ReviewScope }
     | { kind: "runRemove" }
-    | { kind: "reviewMutuals"; scope: ReviewScope }
+    | { kind: "reviewMutuals"; scope: ReviewScope; ghostsOnly: boolean }
     | { kind: "runMutuals" }
     | { kind: "summary" }
     | { kind: "exit" };
@@ -182,15 +184,17 @@ async function updateAdvancedMenu(): Promise<Action | null> {
   4) Rebuild my "to follow back" list from the data I already have
   5) Rebuild my followers list (for "remove as follower")
   6) Rebuild my mutuals list
+  7) Update who liked my posts  (for ghost detection - slow)
 
   b) Back`);
-        const c = await choose("Choose (1-6, b):", [
+        const c = await choose("Choose (1-7, b):", [
             "1",
             "2",
             "3",
             "4",
             "5",
             "6",
+            "7",
             "b",
         ]);
         if (c === "b") return null;
@@ -199,7 +203,8 @@ async function updateAdvancedMenu(): Promise<Action | null> {
         if (c === "3") return { kind: "rebuildUnfollowers" };
         if (c === "4") return { kind: "rebuildToFollow" };
         if (c === "5") return { kind: "rebuildRemove" };
-        return { kind: "rebuildMutuals" };
+        if (c === "6") return { kind: "rebuildMutuals" };
+        return { kind: "getLikers" };
     }
 }
 
@@ -309,8 +314,27 @@ async function mutualsMenu(): Promise<Action | null> {
         const c = await choose("Choose (1-2, b):", ["1", "2", "b"]);
         if (c === "b") return null;
         if (c === "2") return { kind: "runMutuals" };
+        const ghostsOnly = await mutualGroupMenu();
+        if (ghostsOnly === null) continue;
         const scope = await mutualScopeMenu();
-        if (scope) return { kind: "reviewMutuals", scope };
+        if (scope) return { kind: "reviewMutuals", scope, ghostsOnly };
+    }
+}
+
+// Which mutuals to walk through in the review: everyone, or only the "ghosts"
+// (mutuals who never liked a post). Returns null if the user chose "back".
+async function mutualGroupMenu(): Promise<boolean | null> {
+    while (true) {
+        title("Which mutuals should I show you?");
+        console.log(`
+  1) All mutuals
+  2) Only "ghosts"   (mutuals who never liked a post)
+
+  b) Back`);
+        const c = await choose("Choose (1-2, b):", ["1", "2", "b"]);
+        if (c === "1") return false;
+        if (c === "2") return true;
+        return null; // "b"
     }
 }
 
@@ -323,12 +347,14 @@ async function groupMenu(): Promise<RemoveGroup | null> {
   1) All my followers
   2) Only "fans"            (followers I don't follow back)
   3) Only my skip list      (ones I marked "skip" when following back)
+  4) Only "ghosts"          (followers who never liked a post)
 
   b) Back`);
-        const c = await choose("Choose (1-3, b):", ["1", "2", "3", "b"]);
+        const c = await choose("Choose (1-4, b):", ["1", "2", "3", "4", "b"]);
         if (c === "1") return "all";
         if (c === "2") return "fans";
         if (c === "3") return "skip";
+        if (c === "4") return "ghosts";
         return null; // "b"
     }
 }
@@ -337,7 +363,7 @@ async function groupMenu(): Promise<RemoveGroup | null> {
 // just resume-or-everyone.
 async function mutualScopeMenu(): Promise<ReviewScope | null> {
     while (true) {
-        title("Which mutuals should I show you?");
+        title("Which accounts should I show you?");
         console.log(`
   1) Only the ones I haven't reviewed yet   (stop & resume later on the rest)
   2) All of them
@@ -399,6 +425,9 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
         case "getFollowing":
             await getFollowing(page as Page, userName as string);
             return;
+        case "getLikers":
+            await getLikers(page as Page, userName as string);
+            return;
         case "rebuildUnfollowers":
             await getUnfollowers();
             return;
@@ -424,7 +453,7 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
         case "runRemove":
             return runRemoveFollowers(page as Page);
         case "reviewMutuals":
-            return reviewMutuals(page as Page, action.scope);
+            return reviewMutuals(page as Page, action.scope, action.ghostsOnly);
         case "runMutuals":
             return runMutuals(page as Page);
         case "summary":

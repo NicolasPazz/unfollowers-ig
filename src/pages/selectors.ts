@@ -71,6 +71,13 @@ export const SELECTORS = {
     // Clickable entries inside an open menu/dialog (used to find the
     // "Remove follower" item by its text - see TEXT.removeFollower).
     menuItem: 'div[role="dialog"] [role="button"], div[role="dialog"] button',
+
+    // Links to your own posts/reels in the profile grid (ghost detection reads
+    // these to enumerate every post, then scrapes each post's likers). Each grid
+    // cell is an <a href="/<user>/p/<code>/"> or ".../reel/<code>/"; we read the
+    // href (the stable shortcode) rather than Instagram's obfuscated classes.
+    // Scoped to <main> so the nav/suggestions rails don't contribute stray links.
+    postGridLinks: 'main a[href*="/p/"], main a[href*="/reel/"]',
 } as const;
 
 // Text matchers for Instagram's own labels/messages, tolerant to the UI
@@ -142,6 +149,11 @@ export const TEXT = {
 // easily and independently of the list and must be ignored.
 export const LIST_FETCH_URL =
     /\/api\/v1\/friendships\/\d+\/(followers|following)\//i;
+
+// The GET request that actually loads a post's "likes" list (ghost detection).
+// A 429 on this is the reliable "Instagram rate-limited the likers list" signal,
+// analogous to LIST_FETCH_URL for followers/following. The media id is numeric.
+export const LIKERS_FETCH_URL = /\/api\/v1\/media\/\d+\/likers\//i;
 
 // Instagram endpoints the automation relies on.
 export const IG = {

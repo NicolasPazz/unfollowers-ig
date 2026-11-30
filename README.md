@@ -103,7 +103,21 @@ choices, paced).
   good data with partial data). A hard kill mid-scan is recovered automatically
   on the next startup via a lock file + `data/backups/<timestamp>/` snapshots.
 - **Advanced:** run one granular step (update followers / following, or rebuild
-  any single list) when you know you only need one.
+  any single list) when you know you only need one. This is also where
+  **"Update who liked my posts"** lives — the scan that powers ghost detection
+  (see below). It's slow (it opens every post's likes), so it's a separate step;
+  a full refresh runs it automatically at the end.
+
+**Ghost detection.** A **ghost** is a follower who has **never liked any of your
+posts**. To find them, the tool opens your profile, enumerates every post, and
+scrapes each post's "likes" list, unioning everyone into `likers.txt`; a ghost
+is then any follower absent from that union. The scan runs at the end of a full
+refresh (best-effort — if Instagram rate-limits it, your other lists are still
+up to date and you can finish it later from the Advanced menu). `likers.txt` is
+append-only (a union across runs), so a partial scan still helps and is never
+treated as proof someone didn't like you. Ghosts aren't a separate list — they
+surface as a **filter**: a "ghosts" group in the Remove-as-follower review, and
+a "ghosts only" filter in the Mutuals review (see below).
 
 ### 2 — Unfollow people who don't follow me back
 
@@ -121,7 +135,8 @@ still marked.
   **not** block them and does **not** change who you follow). The candidate list
   is *all your followers*, defaulting to **Keep**, so an un-reviewed run never
   removes anyone. Review by group — **all followers**, **fans** (followers you
-  don't follow back), or your **skip list** — then Run. The Run opens **your own
+  don't follow back), your **skip list**, or **ghosts** (followers who never
+  liked a post; needs the likes scan first) — then Run. The Run opens **your own
   Followers list** and clicks the inline **Remove** button on each marked row
   (that's where Instagram puts the control — not in the other profile's "…"
   menu). It scrolls the list top-to-bottom removing the pending accounts, then
@@ -133,7 +148,9 @@ still marked.
 `mutuals.csv` = `following ∩ followers`, a 3-state list. Review with three
 choices per account — **Leave** / **Unfollow** (you stop following, they still
 follow you) / **Cut both** (unfollow **and** remove them as a follower) — then
-Run, which performs the chosen action(s) per account.
+Run, which performs the chosen action(s) per account. You can narrow the review
+to **ghosts only** (mutuals who never liked a post), which is the natural place
+to unfollow or cut a ghost you also follow.
 
 ## Review mode (shared by every job)
 
@@ -194,6 +211,7 @@ list — so you don't have to re-run "Update my lists" to see the effect.
 | --- | --- |
 | `cookies.json` (root) | Injected Instagram session (from `convert-cookies.mjs`) |
 | `followers.txt` / `following.txt` | Who follows you / who you follow (scraped) |
+| `likers.txt` | Everyone who liked ≥1 of your posts (scraped, append-only union; a follower absent from it is a "ghost") |
 | `unfollowers.csv` | Unfollow candidates (`marcado;usuario;url`) |
 | `to_follow.csv` | Follow-back candidates |
 | `remove_followers.csv` | Remove-as-follower candidates (default Keep) |

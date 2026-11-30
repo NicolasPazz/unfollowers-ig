@@ -2,7 +2,7 @@ import { Page, Response } from "playwright";
 import fs from "fs";
 import { logger } from "../logger.ts";
 import { COOKIES_PATH, TIMING } from "../config.ts";
-import { SELECTORS, TEXT, IG, LIST_FETCH_URL } from "./selectors.ts";
+import { SELECTORS, TEXT, IG, LIST_FETCH_URL, LIKERS_FETCH_URL } from "./selectors.ts";
 
 // Thrown when Instagram rate-limits the followers/following list (HTTP 429 on a
 // friendships endpoint, or the modal falling back to "Suggestions for you").
@@ -497,6 +497,141 @@ export class InstagramPage {
     async extractListUsernames(): Promise<string[]> {
         this.addHrefsToSet(await this.collectRowHrefs(), this.scrolledUsernames);
         return Array.from(this.scrolledUsernames);
+    }
+
+    // -------------------------------------------------------------- likers (ghosts)
+
+    // Opens YOUR profile and enumerates every post/reel in the grid, returning a
+    // de-duplicated list of "<kind>/<shortcode>" refs (kind = "p" or "reel"),
+    // e.g. "p/DdCEmF3FZWj". The grid is lazy-loaded, so this scrolls the page to
+    // the bottom, collecting the post links on every step (new cells render as
+    // you scroll) and stopping once the set stops growing. The href's shortcode
+    // is stable; Instagram's grid classes are not, so we read only the href.
+    async collectMyPostShortcodes(username: string): Promise<string[]> {
+        await this.openProfile(username);
+
+        const found = new Map<string, "p" | "reel">();
+        const collect = async () => {
+            const hrefs = await this.page.evaluate((sel: string) => {
+                return Array.from(
+                    document.querySelectorAll<HTMLAnchorElement>(sel)
+                ).map((a) => a.getAttribute("href") || "");
+            }, SELECTORS.postGridLinks);
+            for (const h of hrefs) {
+                // Accept only YOUR posts. Instagram sometimes appends a
+                // "Suggested"/"Explore similar" rail of OTHER people's posts at
+                // the bottom of a profile grid; scraping their likers would
+                // pollute the set and wrongly clear real ghosts. Grid links are
+                // "/<username>/p/<code>/"; a foreign suggestion is "/<other>/p/..".
+                // A bare "/p/<code>/" (no owner segment) is the single-post form
+                // and is accepted too.
+                const owned = h.match(/^\/([^/]+)\/(p|reel)\/([^/?#]+)/);
+                if (owned) {
+                    if (owned[1] !== username) continue; // foreign suggestion
+                    found.set(owned[3] as string, owned[2] as "p" | "reel");
+                    continue;
+                }
+                const bare = h.match(/^\/(p|reel)\/([^/?#]+)/);
+                if (bare && bare[2]) found.set(bare[2], bare[1] as "p" | "reel");
+            }
+        };
+
+        let lastSize = -1;
+        let stableRounds = 0;
+        for (let i = 0; i < TIMING.scrollMaxRounds; i++) {
+            await collect();
+            await this.page.evaluate(() =>
+                window.scrollTo(0, document.body.scrollHeight)
+            );
+            await this.page.waitForTimeout(TIMING.scrollStepMs);
+
+            if (found.size !== lastSize) {
+                lastSize = found.size;
+                stableRounds = 0;
+                continue;
+            }
+            stableRounds++;
+            if (stableRounds >= TIMING.scrollStableRounds) break;
+        }
+        // One last read after the final scroll settled.
+        await collect();
+
+        return [...found.entries()].map(([code, kind]) => `${kind}/${code}`);
+    }
+
+    // Opens the "likes" list of one of your posts (ref = "<kind>/<shortcode>",
+    // e.g. "p/DdCEmF3FZWj") by navigating straight to its /liked_by/ page, which
+    // renders the same virtualized modal as the followers list (a role="dialog"
+    // of rows, each with a /username/ link). Reuses the followers-list scroll
+    // machinery, so extractListUsernames() returns the likers afterward.
+    //
+    // Returns whether the list scrolled to a clean bottom. A post with ZERO likes
+    // (no rows ever appear) is a normal result, not an error: it returns true with
+    // an empty capture. A 429 on the real likers GET (LIKERS_FETCH_URL) is a true
+    // rate-limit and raises RateLimitError so the caller backs off.
+    async openLikersModal(ref: string): Promise<boolean> {
+        let rateLimitedUrl: string | null = null;
+        const onResponse = (resp: Response) => {
+            try {
+                if (resp.status() === 429 && LIKERS_FETCH_URL.test(resp.url())) {
+                    rateLimitedUrl = resp.url();
+                }
+            } catch {
+                /* ignore malformed response events */
+            }
+        };
+        this.page.on("response", onResponse);
+
+        const rateLimit = () =>
+            new RateLimitError(
+                "Instagram rate-limited the likes list (HTTP 429). " +
+                    "This is a cool-down, not a quick hiccup - wait a few hours before trying again."
+            );
+
+        try {
+            await this.ensureSession();
+            await this.page
+                .goto(`${IG.home}${ref}/liked_by/`, {
+                    waitUntil: "domcontentloaded",
+                })
+                .catch(() => {});
+            // Wait for the modal's first rows. A post with no likes never shows
+            // any, so this is allowed to time out (handled as "empty" below).
+            await this.page
+                .waitForSelector(SELECTORS.listUsernameLinks, {
+                    timeout: TIMING.listWaitMs,
+                })
+                .catch(() => {});
+            await this.page.waitForTimeout(TIMING.listModalSettleMs);
+
+            if (rateLimitedUrl) throw rateLimit();
+
+            // No rows at all: a zero-like post (or the dialog didn't open). Treat
+            // as an empty likers set - reset the accumulator so extract returns [].
+            const hasRows =
+                (await this.page.$$(SELECTORS.listUsernameLinks)).length > 0;
+            if (!hasRows) {
+                this.scrolledUsernames = new Set<string>();
+                return true;
+            }
+
+            if (await this.isSuggestionsFallback()) {
+                throw new RateLimitError(
+                    "The likes list opened as 'Suggestions for you' (no real results) - Instagram's rate-limit fallback. Wait a few hours before trying again."
+                );
+            }
+
+            const complete = await this.scrollListToBottom();
+            if (rateLimitedUrl) throw rateLimit();
+            return complete;
+        } catch (err) {
+            if (rateLimitedUrl && !(err instanceof RateLimitError)) {
+                throw rateLimit();
+            }
+            throw err;
+        } finally {
+            this.page.off("response", onResponse);
+        }
     }
 
     // -------------------------------------------------------------- unfollow

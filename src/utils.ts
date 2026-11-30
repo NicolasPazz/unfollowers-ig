@@ -54,6 +54,7 @@ const PROGRESS_MUTUALS_FILE = "review_progress_mutuals.txt";
 // the review flows, run flows and rebuilders can never drift to different names.
 const FOLLOWERS_FILE = "followers.txt"; // who follows me (scraped)
 const FOLLOWING_FILE = "following.txt"; // who I follow (scraped)
+const LIKERS_FILE = "likers.txt"; // everyone who liked >=1 of my posts (scraped, union)
 const UNFOLLOWERS_CSV = "unfollowers.csv"; // following - followers (to unfollow)
 const TO_FOLLOW_CSV = "to_follow.csv"; // followers - following (to follow back)
 const REMOVE_CSV = "remove_followers.csv"; // all followers (to remove as follower)
@@ -433,6 +434,8 @@ function mergeUsernames(fileName: string, scraped: string[]): number {
         ? "followers"
         : fileName.includes("following")
         ? "following"
+        : fileName.includes("likers")
+        ? "likers"
         : fileName;
     logger.info(
         `${who}: ${added} new (${existing.length} so far).`
@@ -875,6 +878,27 @@ export async function scrapeUntilStable(
             await getMutuals(true);
             backupSnapshot(true);
             logger.info("Your lists are up to date.");
+
+            // Ghost detection is best-effort and runs LAST, after the snapshot is
+            // safely backed up: it scans every post's likes, which is slow and the
+            // likeliest step to hit a rate-limit. A failure here must NOT roll back
+            // the good followers/following snapshot we just saved, so it's caught
+            // locally instead of bubbling to the finally's rollback. likers.txt is
+            // a union, so a partial scan still helps and the next refresh fills in.
+            try {
+                await getLikers(page, username);
+            } catch (err) {
+                if (err instanceof RateLimitError) {
+                    logger.warn(
+                        "Instagram rate-limited the likes scan, so ghost detection is partial. " +
+                            "Your other lists are fully up to date; run \"Update who liked my posts\" again later to finish it."
+                    );
+                } else {
+                    logger.warn(
+                        "Couldn't finish scanning who liked your posts; ghost detection may be partial. Your other lists are up to date."
+                    );
+                }
+            }
         }
     } finally {
         // Restore on ANY non-clean outcome (rate-limit, error/throw, safety cap)
@@ -1000,6 +1024,65 @@ export async function getMutuals(prune = true): Promise<number> {
     return added;
 }
 
+// Ghost detection - scrape who liked your posts into likers.txt.
+//
+// Opens your profile, enumerates every post, and for each one scrapes the
+// accounts that liked it, unioning them all into likers.txt. A "ghost" is then
+// any follower absent from that union - computed live by the review flows (the
+// "ghosts" group of the remove-follower review and the ghost filter in the
+// mutuals review), so there is no separate ghosts.csv to keep in sync.
+//
+// likers.txt is MERGED (append-only union), never overwritten: in the same
+// lossy-scrape spirit as followers/following, absence from one run is never
+// treated as proof someone never liked you, and a run cut short by a rate-limit
+// still keeps the likers it found. Throws RateLimitError if Instagram rate-limits
+// the likes list; whatever was collected up to that point is saved first.
+export async function getLikers(page: Page, username: string): Promise<number> {
+    const ig = new InstagramPage(page);
+    logger.info("Looking at who liked your posts (for ghost detection)...");
+
+    const refs = await ig.collectMyPostShortcodes(username);
+    if (refs.length === 0) {
+        logger.warn(
+            "Couldn't find any of your posts to check, so I can't tell who the ghosts are."
+        );
+        return 0;
+    }
+    logger.info(
+        `Found ${refs.length} of your posts. Checking each one's likes (this takes a while)...`
+    );
+
+    const likers = new Set<string>();
+    const save = () => mergeUsernames(LIKERS_FILE, [...likers]);
+
+    let done = 0;
+    try {
+        for (const ref of refs) {
+            await ig.openLikersModal(ref);
+            for (const u of await ig.extractListUsernames()) likers.add(u);
+            done++;
+            if (done % 5 === 0 || done === refs.length) {
+                logger.info(
+                    `Checked ${done}/${refs.length} posts; ${likers.size} unique likers so far.`
+                );
+            }
+            await page.waitForTimeout(TIMING.likersBetweenPostsMs);
+        }
+    } catch (err) {
+        // Save partial progress before bubbling (especially a rate-limit backoff),
+        // so a cut-short run still contributes to the union.
+        save();
+        throw err;
+    }
+
+    save();
+    const total = readUserSet(LIKERS_FILE).size;
+    logger.info(
+        `Done scanning likes: ${total} people have liked at least one of your posts.`
+    );
+    return likers.size;
+}
+
 // A browser-free snapshot of every list's counts, read straight from the files,
 // for the menu "Summary" option. Returns display lines; main.ts prints them.
 export function summaryLines(): string[] {
@@ -1050,6 +1133,21 @@ export function summaryLines(): string[] {
             ? `Mutuals:         ${mut.length} total - ${col0(mut, "unfollow")} unfollow, ${col0(mut, "cut")} cut, ${mut.length - col0(mut, "unfollow") - col0(mut, "cut")} leave`
             : "Mutuals:         (not built yet)"
     );
+
+    // Ghosts = followers who never liked a post. Needs likers.txt (built by
+    // "Update who liked my posts" / a full refresh); until then it's unknown.
+    const likers = readUserSet(LIKERS_FILE);
+    if (likers.size > 0) {
+        const followers = readUserSet(FOLLOWERS_FILE);
+        const ghosts = [...followers].filter((u) => !likers.has(u)).length;
+        lines.push(
+            `Ghosts:          ${ghosts} follower(s) who never liked a post  (from ${likers.size} seen liking)`
+        );
+    } else {
+        lines.push(
+            'Ghosts:          (not scanned yet - run "Update who liked my posts")'
+        );
+    }
 
     return lines;
 }
@@ -2696,10 +2794,11 @@ export async function reviewToFollow(
 }
 
 // Which followers the remove review walks through:
-//   "all"  -> every follower
-//   "fans" -> followers you don't follow back (followers - following)
-//   "skip" -> the accounts you marked "skip" in the follow-back review
-export type RemoveGroup = "all" | "fans" | "skip";
+//   "all"    -> every follower
+//   "fans"   -> followers you don't follow back (followers - following)
+//   "skip"   -> the accounts you marked "skip" in the follow-back review
+//   "ghosts" -> followers who never liked a post (followers - likers.txt)
+export type RemoveGroup = "all" | "fans" | "skip" | "ghosts";
 
 // Review your followers and pick who to remove (make them stop following you).
 // Here "Remove" marks the pick (marcado true) and "Keep" leaves them; the
@@ -2714,17 +2813,34 @@ export async function reviewRemoveFollowers(
     const csvPath = path.resolve("data", REMOVE_CSV);
     const following = readUserSet(FOLLOWING_FILE);
     const skip = new Set(readDecisions(SKIP_FILE).keys());
+
+    // The "ghosts" group needs the likers scan. Without it, "never liked a post"
+    // can't be known, and an empty likers set would wrongly flag EVERY follower as
+    // a ghost - so refuse rather than show a bogus list.
+    const likers = readUserSet(LIKERS_FILE);
+    if (group === "ghosts" && likers.size === 0) {
+        logger.error(
+            'I haven\'t scanned who liked your posts yet, so I can\'t tell which followers are "ghosts". ' +
+                'Run "Update my lists" (full refresh) or the "Update who liked my posts" step first.'
+        );
+        return;
+    }
+
     const extraFilter =
         group === "fans"
             ? (u: string) => !following.has(u)
             : group === "skip"
             ? (u: string) => skip.has(u)
+            : group === "ghosts"
+            ? (u: string) => !likers.has(u)
             : undefined; // "all"
     const groupLabel =
         group === "fans"
             ? "fans (followers you don't follow back)"
             : group === "skip"
             ? "your skip list"
+            : group === "ghosts"
+            ? "ghosts (followers who never liked a post)"
             : "all followers";
 
     await reviewList(
@@ -2774,9 +2890,26 @@ export async function reviewRemoveFollowers(
 // you stop and resume; "all" re-shows everyone.
 export async function reviewMutuals(
     page: Page,
-    scope: ReviewScope = "unreviewed"
+    scope: ReviewScope = "unreviewed",
+    ghostsOnly = false
 ) {
     const csvPath = path.resolve("data", MUTUALS_CSV);
+
+    // Optional ghost filter: only mutuals who never liked a post. Needs the
+    // likers scan; an empty likers set would flag every mutual as a ghost, so
+    // refuse rather than mislead.
+    const likers = readUserSet(LIKERS_FILE);
+    if (ghostsOnly && likers.size === 0) {
+        logger.error(
+            'I haven\'t scanned who liked your posts yet, so I can\'t tell which mutuals are "ghosts". ' +
+                'Run "Update my lists" (full refresh) or the "Update who liked my posts" step first.'
+        );
+        return;
+    }
+    const extraFilter = ghostsOnly
+        ? (u: string) => !likers.has(u)
+        : undefined;
+
     await reviewList(
         page,
         {
@@ -2785,8 +2918,11 @@ export async function reviewMutuals(
             progressFile: PROGRESS_MUTUALS_FILE,
             missingMsg:
                 'You don\'t have a mutuals list yet. Build it from "Update my lists" first.',
-            emptyMsg: "No mutuals to review for this choice.",
-            heading: "Mutuals",
+            emptyMsg: ghostsOnly
+                ? "No ghost mutuals to review for this choice."
+                : "No mutuals to review for this choice.",
+            heading: ghostsOnly ? "Mutuals (ghosts only)" : "Mutuals",
+            extraFilter,
             // The action key IS the estado written to the CSV.
             actions: [
                 { key: "none", label: "Leave", color: "#8899a6", log: "Leave (mutual)" },

@@ -70,6 +70,11 @@ export const TIMING = {
     // Review
     reviewPreloadAhead: 3, // profiles preloaded ahead (in background tabs)
     reviewVerifyTimeoutMs: 6000, // how long the open-profile consistency check waits for the button state (shorter than a real action, so a slow/unreadable profile doesn't stall the review)
+
+    // Likers scrape (ghost detection): pause after opening each post's "likes"
+    // modal before moving to the next post, to space out requests so Instagram's
+    // 429 rate-limit takes longer to trigger while scanning many posts in a row.
+    likersBetweenPostsMs: 2500,
 } as const;
 
 // ---------------------------------------------------------------------------
