@@ -66,12 +66,19 @@ const FOLLOWED_FILE = "followed.txt"; // log of accounts a run followed
 // "personal" sources), scrape who THEY follow, and tally how many of my mutuals
 // follow each account. A high tally = an account deeply embedded in my personal
 // network. All files under data/.
-const CIRCLE_CSV = "circle.csv"; // ranked output: conexiones;usuario;url;relacion
+const CIRCLE_CSV = "circle.csv"; // ranked: conexiones;usuario;url;relacion;conectado_por
 // Cross-referenced with my followers (idea 3): the subset of the ranking that
 // already follows me but I don't follow back - ideal "follow back" candidates,
 // since they are both in my circle AND chose to follow me. Same format.
 const CIRCLE_FOLLOWBACK_CSV = "circle_follow_back.csv";
 const CIRCLE_COUNTS_FILE = "circle_counts.txt"; // running tally (usuario<TAB>count)
+// Who connects me to each circle account: for every discovered account, the set
+// of MY mutuals (the scanned sources) that follow it, as `cuenta<TAB>m1,m2,m3`.
+// This is the record behind the count - it answers "which of the people I follow
+// link me to this account". Count stays in circle_counts.txt (preserves any
+// tally from before this file existed); the connectors here are recorded for
+// every mutual scanned from now on.
+const CIRCLE_LINKS_FILE = "circle_links.txt";
 const CIRCLE_SCANNED_FILE = "circle_scanned.txt"; // my mutuals already scraped (resume)
 // Review + run flow for the follow-back candidates. circle_follow.csv is a normal
 // marcado;usuario;url candidate list (ranked by circle count, opt-in: a fresh row
@@ -145,6 +152,39 @@ function writeTally(fileName: string, m: Map<string, number>): void {
     const p = path.resolve("data", fileName);
     fs.mkdirSync("data", { recursive: true });
     const lines = [...m.entries()].map(([u, c]) => `${u}\t${c}`);
+    fs.writeFileSync(p, lines.length ? lines.join("\n") + "\n" : "", "utf-8");
+}
+
+// Reads/writes a "links" map (account -> set of my mutuals that follow it), one
+// line per account as `cuenta<TAB>m1,m2,m3`. Usernames never contain commas or
+// tabs, so the split is unambiguous. Used to record WHO connects me to each
+// circle account, alongside the plain count in circle_counts.txt.
+function readLinks(fileName: string): Map<string, Set<string>> {
+    const p = path.resolve("data", fileName);
+    const m = new Map<string, Set<string>>();
+    if (!fs.existsSync(p)) return m;
+    for (const line of fs.readFileSync(p, "utf-8").split(/\r?\n/)) {
+        if (!line) continue;
+        const tab = line.indexOf("\t");
+        if (tab < 0) continue;
+        const user = line.slice(0, tab);
+        if (!user) continue;
+        const sources = line
+            .slice(tab + 1)
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        m.set(user, new Set(sources));
+    }
+    return m;
+}
+
+function writeLinks(fileName: string, m: Map<string, Set<string>>): void {
+    const p = path.resolve("data", fileName);
+    fs.mkdirSync("data", { recursive: true });
+    const lines = [...m.entries()].map(
+        ([u, srcs]) => `${u}\t${[...srcs].sort().join(",")}`
+    );
     fs.writeFileSync(p, lines.length ? lines.join("\n") + "\n" : "", "utf-8");
 }
 
@@ -1264,10 +1304,17 @@ export async function getLikers(page: Page, username: string): Promise<number> {
 // Returns both counts so the caller can report them.
 function buildCircleCsv(
     counts: Map<string, number>,
-    myUsername: string
+    myUsername: string,
+    links?: Map<string, Set<string>>
 ): { total: number; followBack: number } {
     const following = readUserSet(FOLLOWING_FILE);
     const followers = readUserSet(FOLLOWERS_FILE);
+    // The connectors (which of my mutuals follow each account) go in their own
+    // column, joined with "," - never ";" (the CSV delimiter). Empty when this
+    // account only came from mutuals scanned before connector-tracking existed.
+    const linkMap = links ?? readLinks(CIRCLE_LINKS_FILE);
+    const connectorsOf = (u: string) =>
+        [...(linkMap.get(u) ?? [])].sort().join(",");
     const ranked = [...counts.entries()]
         .filter(([u]) => u && u !== myUsername)
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -1284,11 +1331,12 @@ function buildCircleCsv(
         });
 
     const rows = ranked.map(
-        ({ u, c, rel }) => `${c};${u};https://www.instagram.com/${u}/;${rel}`
+        ({ u, c, rel }) =>
+            `${c};${u};https://www.instagram.com/${u}/;${rel};${connectorsOf(u)}`
     );
     fs.writeFileSync(
         path.resolve("data", CIRCLE_CSV),
-        "conexiones;usuario;url;relacion\n" +
+        "conexiones;usuario;url;relacion;conectado_por\n" +
             (rows.length ? rows.join("\n") + "\n" : ""),
         "utf-8"
     );
@@ -1297,10 +1345,13 @@ function buildCircleCsv(
     // back, ranked by how embedded they are in my circle.
     const fbRows = ranked
         .filter(({ rel }) => rel === "me-sigue")
-        .map(({ u, c }) => `${c};${u};https://www.instagram.com/${u}/`);
+        .map(
+            ({ u, c }) =>
+                `${c};${u};https://www.instagram.com/${u}/;${connectorsOf(u)}`
+        );
     fs.writeFileSync(
         path.resolve("data", CIRCLE_FOLLOWBACK_CSV),
-        "conexiones;usuario;url\n" +
+        "conexiones;usuario;url;conectado_por\n" +
             (fbRows.length ? fbRows.join("\n") + "\n" : ""),
         "utf-8"
     );
@@ -1334,6 +1385,7 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
 
     const scanned = readUserSet(CIRCLE_SCANNED_FILE);
     const counts = readTally(CIRCLE_COUNTS_FILE);
+    const links = readLinks(CIRCLE_LINKS_FILE);
     const sources = mutuals.filter((s) => !scanned.has(s));
 
     const ig = new InstagramPage(page);
@@ -1344,6 +1396,7 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
 
     const persist = () => {
         writeTally(CIRCLE_COUNTS_FILE, counts);
+        writeLinks(CIRCLE_LINKS_FILE, links);
         writeUserSet(CIRCLE_SCANNED_FILE, scanned);
     };
 
@@ -1361,7 +1414,17 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
             } else {
                 for (const x of r.users) {
                     if (x === username) continue;
-                    counts.set(x, (counts.get(x) ?? 0) + 1);
+                    let srcs = links.get(x);
+                    if (!srcs) {
+                        srcs = new Set<string>();
+                        links.set(x, srcs);
+                    }
+                    // Count each source once (re-scanning a mutual must not
+                    // inflate the count), so the count tracks the connector set.
+                    if (!srcs.has(src)) {
+                        srcs.add(src);
+                        counts.set(x, (counts.get(x) ?? 0) + 1);
+                    }
                 }
                 if (!r.complete)
                     logger.info(`${src}: their following list may be partial.`);
@@ -1435,7 +1498,7 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
     }
 
     persist();
-    const { total, followBack } = buildCircleCsv(counts, username);
+    const { total, followBack } = buildCircleCsv(counts, username, links);
     // Build the reviewable candidate lists (ranked, opt-in) so they're ready for
     // "Follow back from my circle" and "Discover from my circle".
     await getCircleFollowCandidates(true);
