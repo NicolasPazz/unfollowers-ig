@@ -2643,10 +2643,16 @@ export async function reviewRemoveFollowers(
                 markMany(csvPath, us, key === "yes", REMOVE_PICKS_FILE, REVIEWED_REMOVE_FILE, true),
             extraFilter,
             // Valid here = they still follow me (there's something to remove).
+            // The "fans" group has a second invariant: a fan is a follower I do
+            // NOT follow back, so if I've started following them since the list
+            // was built they're no longer a fan (they're a mutual now) - skip
+            // and record that I follow them so the lists get corrected.
             verify: async (ig) => {
                 const r = await ig.relationshipSnapshot(TIMING.reviewVerifyTimeoutMs);
                 if (r.theyFollowMe === "no")
                     return { ok: false, reason: "they no longer follow you", truth: { followerOfMe: false } };
+                if (group === "fans" && r.iFollow === "yes")
+                    return { ok: false, reason: "you now follow them (no longer a fan)", truth: { iFollowThem: true } };
                 return { ok: true };
             },
         },
