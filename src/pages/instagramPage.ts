@@ -769,12 +769,15 @@ export class InstagramPage {
         await this.page.waitForSelector(SELECTORS.followButton);
     }
 
+    // Whether the profile shows the "page not available" message. Uses an
+    // IMMEDIATE query ($$ returns [] at once when absent) instead of
+    // locator.textContent(), which auto-waits up to the default timeout (30s) -
+    // on a normal profile the element never appears, so that wait used to stall
+    // every review profile by 30 seconds.
     async isProfileUnavailable(): Promise<boolean> {
-        const text =
-            (await this.page
-                .locator(SELECTORS.unavailableText)
-                .textContent()
-                .catch(() => null)) ?? "";
+        const els = await this.page.$$(SELECTORS.unavailableText);
+        if (els.length === 0) return false;
+        const text = (await els[0]!.textContent().catch(() => null)) ?? "";
         return TEXT.unavailable.test(text);
     }
 
