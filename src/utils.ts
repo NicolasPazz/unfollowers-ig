@@ -1370,8 +1370,10 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
             rateSleeps = 0;
             done++;
             i++;
+            // Persist after EVERY account so closing/crashing loses nothing but
+            // the one in progress (the file writes are tiny next to a scrape).
+            persist();
             if (done % 5 === 0 || i === sources.length) {
-                persist();
                 logger.info(
                     `Scanned ${done}/${sources.length}; ${counts.size} distinct accounts seen so far.`
                 );
