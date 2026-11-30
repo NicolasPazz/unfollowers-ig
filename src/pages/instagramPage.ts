@@ -217,6 +217,43 @@ export class InstagramPage {
         return this.openListModal(SELECTORS.followingLink);
     }
 
+    // Scrapes WHO `username` follows, for the "circle" discovery scan. Reads
+    // their profile counts first and SKIPS (without scraping) an account that
+    // follows more than `maxFollowing` (mass-followers / brands add noise and are
+    // hugely expensive to scrape) or whose profile is unavailable. Returns the
+    // usernames they follow (empty when skipped). A 429 inside raises
+    // RateLimitError (via openListModal) so the caller can back off and resume.
+    async scrapeFollowingOf(
+        username: string,
+        maxFollowing = 0
+    ): Promise<{
+        skipped: boolean;
+        following: number | null;
+        users: string[];
+        complete: boolean;
+    }> {
+        await this.openProfile(username);
+        if (await this.isProfileUnavailable()) {
+            return { skipped: true, following: null, users: [], complete: true };
+        }
+        const counts = await this.declaredCounts();
+        if (
+            maxFollowing > 0 &&
+            counts.following != null &&
+            counts.following > maxFollowing
+        ) {
+            return {
+                skipped: true,
+                following: counts.following,
+                users: [],
+                complete: true,
+            };
+        }
+        const complete = await this.openListModal(SELECTORS.followingLink);
+        const users = await this.extractListUsernames();
+        return { skipped: false, following: counts.following, users, complete };
+    }
+
     // Opens a followers/following modal and detects a real rate-limit two ways:
     // the "Suggestions for you" fallback TEXT, and a 429 on the list-fetch GET.
     //

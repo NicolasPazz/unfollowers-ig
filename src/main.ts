@@ -10,6 +10,7 @@ import {
     getFollowers,
     getFollowing,
     getLikers,
+    scanCircle,
     getUnfollowers,
     scrapeUntilStable,
     unfollow,
@@ -83,6 +84,7 @@ type Action =
     | { kind: "getFollowers" }
     | { kind: "getFollowing" }
     | { kind: "getLikers" }
+    | { kind: "scanCircle" }
     | { kind: "rebuildUnfollowers" }
     | { kind: "rebuildToFollow" }
     | { kind: "rebuildRemove" }
@@ -186,9 +188,10 @@ async function updateAdvancedMenu(): Promise<Action | null> {
   5) Rebuild my followers list (for "remove as follower")
   6) Rebuild my mutuals list
   7) Update who liked my posts  (for ghost detection - slow)
+  8) Scan my circle            (who the people I follow also follow - slow)
 
   b) Back`);
-        const c = await choose("Choose (1-7, b):", [
+        const c = await choose("Choose (1-8, b):", [
             "1",
             "2",
             "3",
@@ -196,6 +199,7 @@ async function updateAdvancedMenu(): Promise<Action | null> {
             "5",
             "6",
             "7",
+            "8",
             "b",
         ]);
         if (c === "b") return null;
@@ -205,7 +209,8 @@ async function updateAdvancedMenu(): Promise<Action | null> {
         if (c === "4") return { kind: "rebuildToFollow" };
         if (c === "5") return { kind: "rebuildRemove" };
         if (c === "6") return { kind: "rebuildMutuals" };
-        return { kind: "getLikers" };
+        if (c === "7") return { kind: "getLikers" };
+        return { kind: "scanCircle" };
     }
 }
 
@@ -452,6 +457,9 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
             return;
         case "getLikers":
             await getLikers(page as Page, userName as string);
+            return;
+        case "scanCircle":
+            await scanCircle(page as Page, userName as string);
             return;
         case "rebuildUnfollowers":
             await getUnfollowers();

@@ -62,6 +62,18 @@ const MUTUALS_CSV = "mutuals.csv"; // following ∩ followers (3-state estado)
 const UNFOLLOWED_FILE = "unfollowed.txt"; // log of accounts a run unfollowed
 const FOLLOWED_FILE = "followed.txt"; // log of accounts a run followed
 
+// "Circle" discovery: for each account I follow, scrape who THEY follow, and
+// tally how many of my followings follow each account. A high tally = an account
+// deeply embedded in my personal network. All files under data/.
+const CIRCLE_CSV = "circle.csv"; // ranked output: conexiones;usuario;url;relacion
+const CIRCLE_COUNTS_FILE = "circle_counts.txt"; // running tally (usuario<TAB>count)
+const CIRCLE_SCANNED_FILE = "circle_scanned.txt"; // my followings already scraped (resume)
+// Skip scraping the following-list of an account that itself follows more than
+// this (mass-followers / brands: noisy and very expensive). 0 disables the cap.
+const CIRCLE_MAX_FOLLOWING = 2000;
+// Pause between scraping one source account's following-list and the next.
+const CIRCLE_BETWEEN_MS = 1500;
+
 // ---------------------------------------------------------------------------
 //  Scraping: followers / following / unfollowers
 // ---------------------------------------------------------------------------
@@ -84,6 +96,30 @@ function writeUserSet(fileName: string, set: Set<string>): void {
     const p = path.resolve("data", fileName);
     fs.mkdirSync("data", { recursive: true });
     fs.writeFileSync(p, set.size ? [...set].join("\n") + "\n" : "", "utf-8");
+}
+
+// A simple username -> count tally file (one "username<TAB>count" per line),
+// used by the "circle" scan so its running totals survive a resume.
+function readTally(fileName: string): Map<string, number> {
+    const p = path.resolve("data", fileName);
+    const m = new Map<string, number>();
+    if (!fs.existsSync(p)) return m;
+    for (const line of fs.readFileSync(p, "utf-8").split(/\r?\n/)) {
+        if (!line) continue;
+        const tab = line.indexOf("\t");
+        if (tab < 0) continue;
+        const user = line.slice(0, tab);
+        const count = Number(line.slice(tab + 1));
+        if (user && Number.isFinite(count)) m.set(user, count);
+    }
+    return m;
+}
+
+function writeTally(fileName: string, m: Map<string, number>): void {
+    const p = path.resolve("data", fileName);
+    fs.mkdirSync("data", { recursive: true });
+    const lines = [...m.entries()].map(([u, c]) => `${u}\t${c}`);
+    fs.writeFileSync(p, lines.length ? lines.join("\n") + "\n" : "", "utf-8");
 }
 
 // Adds or removes a username from a ground-truth set file (followers.txt /
@@ -1131,6 +1167,144 @@ export async function getLikers(page: Page, username: string): Promise<number> {
     return likers.size;
 }
 
+// Build the ranked circle.csv from the tally. `relacion` annotates whether I
+// already follow / am followed by each account, so NEW discoveries stand out.
+function buildCircleCsv(counts: Map<string, number>, myUsername: string): number {
+    const following = readUserSet(FOLLOWING_FILE);
+    const followers = readUserSet(FOLLOWERS_FILE);
+    const rows = [...counts.entries()]
+        .filter(([u]) => u && u !== myUsername)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([u, c]) => {
+            const rel =
+                following.has(u) && followers.has(u)
+                    ? "mutuo"
+                    : following.has(u)
+                    ? "sigo"
+                    : followers.has(u)
+                    ? "me-sigue"
+                    : "nuevo";
+            return `${c};${u};https://www.instagram.com/${u}/;${rel}`;
+        });
+    const p = path.resolve("data", CIRCLE_CSV);
+    fs.writeFileSync(
+        p,
+        "conexiones;usuario;url;relacion\n" +
+            (rows.length ? rows.join("\n") + "\n" : ""),
+        "utf-8"
+    );
+    return rows.length;
+}
+
+// "Circle" discovery scan. For each account I follow (the sources), scrape who
+// THEY follow and tally it, so circle.csv ends up ranked by how many of my
+// followings follow each account - the ones most embedded in my personal
+// network. Resumable: sources already done live in circle_scanned.txt and the
+// running tally in circle_counts.txt, so a rate-limit (or closing the program)
+// just means re-running continues where it left off. Read-only: it never
+// changes who you follow or any other list.
+export async function scanCircle(page: Page, username: string): Promise<void> {
+    const following = readUserSet(FOLLOWING_FILE);
+    if (following.size === 0) {
+        logger.error(
+            'I don\'t know who you follow yet. Run "Update my lists" first.'
+        );
+        return;
+    }
+
+    const scanned = readUserSet(CIRCLE_SCANNED_FILE);
+    const counts = readTally(CIRCLE_COUNTS_FILE);
+    const sources = [...following].filter((s) => !scanned.has(s));
+
+    const ig = new InstagramPage(page);
+    logger.info(
+        `Circle scan: ${sources.length} of ${following.size} account(s) you follow still to scan ` +
+            `(skipping any that follow more than ${CIRCLE_MAX_FOLLOWING}). This is slow - let it run.`
+    );
+
+    const persist = () => {
+        writeTally(CIRCLE_COUNTS_FILE, counts);
+        writeUserSet(CIRCLE_SCANNED_FILE, scanned);
+    };
+
+    let done = 0;
+    let rateSleeps = 0;
+    let i = 0;
+    while (i < sources.length) {
+        const src = sources[i] as string;
+        try {
+            const r = await ig.scrapeFollowingOf(src, CIRCLE_MAX_FOLLOWING);
+            if (r.skipped) {
+                logger.info(
+                    `Skipped ${src} (follows ${r.following ?? "?"} - over cap or unavailable).`
+                );
+            } else {
+                for (const x of r.users) {
+                    if (x === username) continue;
+                    counts.set(x, (counts.get(x) ?? 0) + 1);
+                }
+                if (!r.complete)
+                    logger.info(`${src}: their following list may be partial.`);
+            }
+            scanned.add(src);
+            rateSleeps = 0;
+            done++;
+            i++;
+            if (done % 5 === 0 || i === sources.length) {
+                persist();
+                logger.info(
+                    `Scanned ${done}/${sources.length}; ${counts.size} distinct accounts seen so far.`
+                );
+            }
+            await page.waitForTimeout(CIRCLE_BETWEEN_MS);
+        } catch (err) {
+            if (err instanceof RateLimitError) {
+                persist(); // keep progress before the wait
+                rateSleeps++;
+                if (rateSleeps > MAX_BLOCK_SLEEPS) {
+                    logger.warn(
+                        "Still rate-limited after a long wait - stopping the circle scan. Run it again later to continue where it left off."
+                    );
+                    break;
+                }
+                await longSleep(
+                    page,
+                    withJitter(BLOCK_BACKOFF_MS),
+                    "Instagram rate-limited the circle scan (a cool-down); I'll continue automatically - you can leave this running."
+                );
+                continue; // retry the SAME source (it was not marked scanned)
+            }
+            logger.warn(
+                `${src}: couldn't read who they follow (${
+                    (err as Error).message.split("\n")[0]
+                }) - skipping.`
+            );
+            scanned.add(src);
+            done++;
+            i++;
+        }
+    }
+
+    persist();
+    const total = buildCircleCsv(counts, username);
+    logger.info(`Circle ranking ready: ${total} account(s) in data/${CIRCLE_CSV}.`);
+
+    // Print the top of the ranking so you see it without opening the file.
+    const top = [...counts.entries()]
+        .filter(([u]) => u && u !== username)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 30);
+    if (top.length) {
+        logger.info(
+            "Top of your circle (most followed by the people you follow):"
+        );
+        for (const [u, c] of top) {
+            const tag = following.has(u) ? "" : "   <- you don't follow them yet";
+            logger.info(`   ${c}  ${u}${tag}`);
+        }
+    }
+}
+
 // A browser-free snapshot of every list's counts, read straight from the files,
 // for the menu "Summary" option. Returns display lines; main.ts prints them.
 export function summaryLines(): string[] {
@@ -1194,6 +1368,20 @@ export function summaryLines(): string[] {
     } else {
         lines.push(
             'Ghosts:          (not scanned yet - run "Update who liked my posts")'
+        );
+    }
+
+    // Circle: how many accounts the discovery scan has ranked + its progress.
+    const circle = readTally(CIRCLE_COUNTS_FILE);
+    if (circle.size > 0) {
+        const scanned = readUserSet(CIRCLE_SCANNED_FILE).size;
+        const totalFollowing = readUserSet(FOLLOWING_FILE).size;
+        lines.push(
+            `Circle:          ${circle.size} accounts ranked (scanned ${scanned}/${totalFollowing} of your follows) - data/circle.csv`
+        );
+    } else {
+        lines.push(
+            'Circle:          (not scanned yet - Advanced -> "Scan my circle")'
         );
     }
 
