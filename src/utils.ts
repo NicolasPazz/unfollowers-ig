@@ -1407,9 +1407,23 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
                 );
                 continue; // retry the SAME source (it was not marked scanned)
             }
+            // The browser/page/context was closed (you closed Chrome, or it
+            // crashed). Every remaining source would throw the same way, so
+            // STOP here WITHOUT marking this one scanned - otherwise we'd burn
+            // through the whole queue marking un-scanned accounts as done and
+            // corrupt the resume. The ones not yet scanned stay pending.
+            const msg = (err as Error).message ?? "";
+            if (/has been closed|Target (page|closed)|browser has been closed/i.test(msg)) {
+                persist();
+                logger.warn(
+                    `Browser was closed - stopping the circle scan at ${done}/${sources.length}. ` +
+                        'Re-run "Scan my circle" to continue where it left off.'
+                );
+                break;
+            }
             logger.warn(
                 `${src}: couldn't read who they follow (${
-                    (err as Error).message.split("\n")[0]
+                    msg.split("\n")[0]
                 }) - skipping.`
             );
             scanned.add(src);
