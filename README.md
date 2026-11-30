@@ -120,16 +120,22 @@ surface as a **filter**: a "ghosts" group in the Remove-as-follower review, and
 a "ghosts only" filter in the Mutuals review (see below).
 
 **Circle discovery (read-only).** The Advanced step **"Scan my circle"** finds
-accounts in your personal network: for every account you follow, it scrapes who
-*they* follow and tallies it, so `circle.csv` comes out **ranked by how many of
-the people you follow also follow each account** (desc), with a `relacion` column
+accounts in your personal network: for every one of your **mutuals** (people you
+follow who also follow you — the most personal slice of your graph), it scrapes
+who *they* follow and tallies it, so `circle.csv` comes out **ranked by how many
+of your mutuals follow each account** (desc), with a `relacion` column
 (`mutuo` / `sigo` / `me-sigue` / `nuevo`) so new discoveries stand out. The
-higher the count, the more embedded that account is in your circle. It changes
-**nothing** (no follows/unfollows). It's slow (it opens the following-list of
-each account you follow) and resumable: progress lives in `circle_scanned.txt` +
-`circle_counts.txt`, so a rate-limit or a close just means re-running continues
-where it left off. Accounts that themselves follow more than a cap (default
-2000, a `const` in `utils.ts`) are skipped as noise.
+higher the count, the more embedded that account is in your circle. Using only
+mutuals as the sources keeps the ranking tight and is far cheaper than scanning
+every following. It also writes **`circle_follow_back.csv`**: the `me-sigue`
+subset (accounts in your circle that already follow you but you don't follow
+back) ranked by circle count — the ideal **follow-back candidates**, since
+they're both in your circle *and* chose to follow you. It changes **nothing**
+(no follows/unfollows). It's slow (it opens each mutual's following-list) and
+resumable: progress lives in `circle_scanned.txt` + `circle_counts.txt`, so a
+rate-limit or a close just means re-running continues where it left off.
+Accounts that themselves follow more than a cap (default 2000, a `const` in
+`utils.ts`) are skipped as noise.
 
 ### 2 — Unfollow people who don't follow me back
 
@@ -232,8 +238,9 @@ list — so you don't have to re-run "Update my lists" to see the effect.
 | `cookies.json` (root) | Injected Instagram session (from `convert-cookies.mjs`) |
 | `followers.txt` / `following.txt` | Who follows you / who you follow (scraped) |
 | `likers.txt` | Everyone who liked ≥1 of your posts (scraped, append-only union; a follower absent from it is a "ghost") |
-| `circle.csv` | Circle ranking (`conexiones;usuario;url;relacion`): how many of the people you follow also follow each account |
-| `circle_counts.txt` / `circle_scanned.txt` | Circle-scan running tally + which of your follows are already scanned (resume) |
+| `circle.csv` | Circle ranking (`conexiones;usuario;url;relacion`): how many of your mutuals follow each account |
+| `circle_follow_back.csv` | Follow-back candidates (`conexiones;usuario;url`): the `me-sigue` subset of the circle ranking (in your circle and already follow you) |
+| `circle_counts.txt` / `circle_scanned.txt` | Circle-scan running tally + which of your mutuals are already scanned (resume) |
 | `unfollowers.csv` | Unfollow candidates (`marcado;usuario;url`) |
 | `to_follow.csv` | Follow-back candidates |
 | `remove_followers.csv` | Remove-as-follower candidates (default Keep) |

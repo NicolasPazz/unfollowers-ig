@@ -62,12 +62,17 @@ const MUTUALS_CSV = "mutuals.csv"; // following ∩ followers (3-state estado)
 const UNFOLLOWED_FILE = "unfollowed.txt"; // log of accounts a run unfollowed
 const FOLLOWED_FILE = "followed.txt"; // log of accounts a run followed
 
-// "Circle" discovery: for each account I follow, scrape who THEY follow, and
-// tally how many of my followings follow each account. A high tally = an account
-// deeply embedded in my personal network. All files under data/.
+// "Circle" discovery: for each of my MUTUALS (we follow each other - the most
+// "personal" sources), scrape who THEY follow, and tally how many of my mutuals
+// follow each account. A high tally = an account deeply embedded in my personal
+// network. All files under data/.
 const CIRCLE_CSV = "circle.csv"; // ranked output: conexiones;usuario;url;relacion
+// Cross-referenced with my followers (idea 3): the subset of the ranking that
+// already follows me but I don't follow back - ideal "follow back" candidates,
+// since they are both in my circle AND chose to follow me. Same format.
+const CIRCLE_FOLLOWBACK_CSV = "circle_follow_back.csv";
 const CIRCLE_COUNTS_FILE = "circle_counts.txt"; // running tally (usuario<TAB>count)
-const CIRCLE_SCANNED_FILE = "circle_scanned.txt"; // my followings already scraped (resume)
+const CIRCLE_SCANNED_FILE = "circle_scanned.txt"; // my mutuals already scraped (resume)
 // Skip scraping the following-list of an account that itself follows more than
 // this (mass-followers / brands: noisy and very expensive). 0 disables the cap.
 const CIRCLE_MAX_FOLLOWING = 2000;
@@ -1169,10 +1174,16 @@ export async function getLikers(page: Page, username: string): Promise<number> {
 
 // Build the ranked circle.csv from the tally. `relacion` annotates whether I
 // already follow / am followed by each account, so NEW discoveries stand out.
-function buildCircleCsv(counts: Map<string, number>, myUsername: string): number {
+// Also writes circle_follow_back.csv: the "me-sigue" subset (they follow me, I
+// don't follow back) ranked by circle count - the ideal follow-back candidates.
+// Returns both counts so the caller can report them.
+function buildCircleCsv(
+    counts: Map<string, number>,
+    myUsername: string
+): { total: number; followBack: number } {
     const following = readUserSet(FOLLOWING_FILE);
     const followers = readUserSet(FOLLOWERS_FILE);
-    const rows = [...counts.entries()]
+    const ranked = [...counts.entries()]
         .filter(([u]) => u && u !== myUsername)
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .map(([u, c]) => {
@@ -1184,41 +1195,65 @@ function buildCircleCsv(counts: Map<string, number>, myUsername: string): number
                     : followers.has(u)
                     ? "me-sigue"
                     : "nuevo";
-            return `${c};${u};https://www.instagram.com/${u}/;${rel}`;
+            return { u, c, rel };
         });
-    const p = path.resolve("data", CIRCLE_CSV);
+
+    const rows = ranked.map(
+        ({ u, c, rel }) => `${c};${u};https://www.instagram.com/${u}/;${rel}`
+    );
     fs.writeFileSync(
-        p,
+        path.resolve("data", CIRCLE_CSV),
         "conexiones;usuario;url;relacion\n" +
             (rows.length ? rows.join("\n") + "\n" : ""),
         "utf-8"
     );
-    return rows.length;
+
+    // Idea 3: cross with followers -> accounts that follow me but I don't follow
+    // back, ranked by how embedded they are in my circle.
+    const fbRows = ranked
+        .filter(({ rel }) => rel === "me-sigue")
+        .map(({ u, c }) => `${c};${u};https://www.instagram.com/${u}/`);
+    fs.writeFileSync(
+        path.resolve("data", CIRCLE_FOLLOWBACK_CSV),
+        "conexiones;usuario;url\n" +
+            (fbRows.length ? fbRows.join("\n") + "\n" : ""),
+        "utf-8"
+    );
+
+    return { total: rows.length, followBack: fbRows.length };
 }
 
-// "Circle" discovery scan. For each account I follow (the sources), scrape who
+// "Circle" discovery scan. For each of my MUTUALS (the sources - the people I
+// follow who also follow me, the most "personal" slice of my graph), scrape who
 // THEY follow and tally it, so circle.csv ends up ranked by how many of my
-// followings follow each account - the ones most embedded in my personal
-// network. Resumable: sources already done live in circle_scanned.txt and the
+// mutuals follow each account - the ones most embedded in my personal network.
+// Mutuals-only keeps the ranking tight and is far cheaper than scanning every
+// following. Resumable: sources already done live in circle_scanned.txt and the
 // running tally in circle_counts.txt, so a rate-limit (or closing the program)
 // just means re-running continues where it left off. Read-only: it never
 // changes who you follow or any other list.
 export async function scanCircle(page: Page, username: string): Promise<void> {
     const following = readUserSet(FOLLOWING_FILE);
-    if (following.size === 0) {
+    const followers = readUserSet(FOLLOWERS_FILE);
+    if (following.size === 0 || followers.size === 0) {
         logger.error(
-            'I don\'t know who you follow yet. Run "Update my lists" first.'
+            'I don\'t know your mutuals yet. Run "Update my lists" first.'
         );
+        return;
+    }
+    const mutuals = [...following].filter((u) => followers.has(u));
+    if (mutuals.length === 0) {
+        logger.error('You have no mutuals to scan. Run "Update my lists" first.');
         return;
     }
 
     const scanned = readUserSet(CIRCLE_SCANNED_FILE);
     const counts = readTally(CIRCLE_COUNTS_FILE);
-    const sources = [...following].filter((s) => !scanned.has(s));
+    const sources = mutuals.filter((s) => !scanned.has(s));
 
     const ig = new InstagramPage(page);
     logger.info(
-        `Circle scan: ${sources.length} of ${following.size} account(s) you follow still to scan ` +
+        `Circle scan: ${sources.length} of your ${mutuals.length} mutual(s) still to scan ` +
             `(skipping any that follow more than ${CIRCLE_MAX_FOLLOWING}). This is slow - let it run.`
     );
 
@@ -1286,22 +1321,39 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
     }
 
     persist();
-    const total = buildCircleCsv(counts, username);
-    logger.info(`Circle ranking ready: ${total} account(s) in data/${CIRCLE_CSV}.`);
+    const { total, followBack } = buildCircleCsv(counts, username);
+    logger.info(
+        `Circle ranking ready: ${total} account(s) in data/${CIRCLE_CSV} ` +
+            `(${followBack} follow-back candidate(s) in data/${CIRCLE_FOLLOWBACK_CSV}).`
+    );
 
     // Print the top of the ranking so you see it without opening the file.
-    const top = [...counts.entries()]
+    const ranked = [...counts.entries()]
         .filter(([u]) => u && u !== username)
-        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-        .slice(0, 30);
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const top = ranked.slice(0, 30);
     if (top.length) {
-        logger.info(
-            "Top of your circle (most followed by the people you follow):"
-        );
+        logger.info("Top of your circle (most followed by your mutuals):");
         for (const [u, c] of top) {
-            const tag = following.has(u) ? "" : "   <- you don't follow them yet";
+            const tag = following.has(u)
+                ? ""
+                : followers.has(u)
+                ? "   <- follows you, you don't follow back"
+                : "   <- new - you don't follow them yet";
             logger.info(`   ${c}  ${u}${tag}`);
         }
+    }
+
+    // Idea 3: surface the best follow-back candidates (in your circle AND they
+    // already follow you) on their own, since those are the actionable ones.
+    const fbTop = ranked
+        .filter(([u]) => !following.has(u) && followers.has(u))
+        .slice(0, 20);
+    if (fbTop.length) {
+        logger.info(
+            "Top follow-back candidates (in your circle and already follow you):"
+        );
+        for (const [u, c] of fbTop) logger.info(`   ${c}  ${u}`);
     }
 }
 
@@ -1375,9 +1427,11 @@ export function summaryLines(): string[] {
     const circle = readTally(CIRCLE_COUNTS_FILE);
     if (circle.size > 0) {
         const scanned = readUserSet(CIRCLE_SCANNED_FILE).size;
-        const totalFollowing = readUserSet(FOLLOWING_FILE).size;
+        const following = readUserSet(FOLLOWING_FILE);
+        const followers = readUserSet(FOLLOWERS_FILE);
+        const totalMutuals = [...following].filter((u) => followers.has(u)).length;
         lines.push(
-            `Circle:          ${circle.size} accounts ranked (scanned ${scanned}/${totalFollowing} of your follows) - data/circle.csv`
+            `Circle:          ${circle.size} accounts ranked (scanned ${scanned}/${totalMutuals} mutuals) - data/circle.csv`
         );
     } else {
         lines.push(

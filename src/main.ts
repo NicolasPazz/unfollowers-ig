@@ -188,7 +188,7 @@ async function updateAdvancedMenu(): Promise<Action | null> {
   5) Rebuild my followers list (for "remove as follower")
   6) Rebuild my mutuals list
   7) Update who liked my posts  (for ghost detection - slow)
-  8) Scan my circle            (who the people I follow also follow - slow)
+  8) Scan my circle            (who my mutuals also follow - slow)
 
   b) Back`);
         const c = await choose("Choose (1-8, b):", [
