@@ -400,6 +400,54 @@ function readCsvUsernames(csvPath: string): Set<string> {
     return set;
 }
 
+// Removes one username's row from a candidate CSV (matched on the usuario
+// column). No-op if the file or the row is absent.
+function removeUserFromCsv(csvFile: string, user: string): void {
+    const csvPath = path.resolve("data", csvFile);
+    if (!fs.existsSync(csvPath)) return;
+    const lines = fs
+        .readFileSync(csvPath, "utf-8")
+        .split(/\r?\n/)
+        .filter(Boolean);
+    if (lines.length === 0) return;
+    const [header, ...data] = lines;
+    const kept = data.filter((row) => row.split(";")[1] !== user);
+    if (kept.length === data.length) return;
+    fs.writeFileSync(
+        csvPath,
+        [header, ...kept].join("\n") + (kept.length ? "\n" : ""),
+        "utf-8"
+    );
+}
+
+// Positive evidence an account no longer exists (its profile is "page not
+// available" / "Esta página no está disponible"): purge it from EVERYTHING - the
+// ground-truth snapshots, every decision/ledger file, and every candidate CSV -
+// so it disappears from all lists and never comes back on a rebuild. This is the
+// one case where dropping on absence is safe: a dead profile is hard proof, not
+// a lossy scrape. (likers.txt is intentionally left untouched - it's an
+// append-only historical union and a stale entry there is harmless.)
+function purgeDeletedAccount(user: string): void {
+    setMembership(FOLLOWERS_FILE, user, false);
+    setMembership(FOLLOWING_FILE, user, false);
+    for (const f of [
+        KEEP_FILE,
+        SKIP_FILE,
+        REMOVE_PICKS_FILE,
+        MUTUALS_DECISIONS_FILE,
+        REVIEWED_UNFOLLOW_FILE,
+        REVIEWED_FOLLOW_FILE,
+        REVIEWED_REMOVE_FILE,
+        REVIEWED_MUTUALS_FILE,
+    ]) {
+        const m = readDecisions(f);
+        if (m.delete(user)) writeDecisions(f, m);
+    }
+    for (const csv of [UNFOLLOWERS_CSV, TO_FOLLOW_CSV, REMOVE_CSV, MUTUALS_CSV]) {
+        removeUserFromCsv(csv, user);
+    }
+}
+
 // Merges freshly scraped usernames into the file as a UNION (append-only), so
 // what a round misses (Instagram recycles rows in long lists) gets filled in by
 // later rounds. Returns how many usernames were NEW this call.
@@ -1547,6 +1595,13 @@ export async function unfollow(page: Page) {
         // outcome means the account is resolved, so drop it from the CSV.
         if (result !== "failed") removeFromCsv(user);
 
+        // Deleted account ("page not available"): purge it from every list so it
+        // never comes back, and refresh the derived lists at the end.
+        if (result === "unavailable") {
+            purgeDeletedAccount(user);
+            changed = true;
+        }
+
         // Only a real unfollow performed THIS run counts for limits + logs.
         if (result === "unfollowed") {
             recordAction(UNFOLLOW_HISTORY_FILE);
@@ -1931,6 +1986,17 @@ export async function runMutuals(page: Page) {
                 changed = true;
                 await pace();
             }
+            // Deleted account ("page not available"): purge it from every list
+            // and move on - there's nothing left to unfollow or cut.
+            if (r1 === "unavailable") {
+                purgeDeletedAccount(user);
+                changed = true;
+                logger.info(
+                    `${user}: account no longer exists - removed from your lists.`
+                );
+                i++;
+                continue;
+            }
             // Unfollow unresolved (e.g. "failed"/"unknown"): keep for retry.
             if (r1 === "failed") keep = true;
 
@@ -2180,6 +2246,12 @@ export async function followBack(page: Page) {
         blockSleeps = 0;
 
         if (result !== "failed") removeFromCsv(user);
+
+        // Deleted account ("page not available"): purge it from every list.
+        if (result === "unavailable") {
+            purgeDeletedAccount(user);
+            changed = true;
+        }
 
         if (result === "followed") {
             recordAction(FOLLOW_HISTORY_FILE);
@@ -2568,13 +2640,29 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     // review it, false if it was auto-skipped (correction applied). An unreadable
     // profile is treated as "still belongs" so a weak reading never drops a row.
     async function verifyCurrent(): Promise<boolean> {
-        if (!ui.verify) return true;
         const p = pagesByIndex.get(cursor);
         if (!p) return true;
+        const username = users[cursor] as string;
+        // Deleted account ("page not available"): purge it from every list and
+        // auto-skip. Checked for every review flow, even ones without a `verify`.
+        try {
+            if (await new InstagramPage(p).isProfileUnavailable()) {
+                purgeDeletedAccount(username);
+                dropFromCsv(username);
+                listsDirty = true;
+                logger.info(
+                    `Skipped ${username}: account no longer exists - removed from your lists.`
+                );
+                return false;
+            }
+        } catch {
+            /* couldn't read page state; fall through to the normal check */
+        }
+        if (!ui.verify) return true;
         try {
             const v = await ui.verify(new InstagramPage(p));
             if (v.ok) return true;
-            applyInconsistency(users[cursor] as string, v);
+            applyInconsistency(username, v);
             return false;
         } catch {
             return true;

@@ -176,7 +176,12 @@ the bar captures clicks.
   against the list's invariant. If it no longer fits (e.g. you're reviewing
   follow-backs but they've stopped following you), it is **auto-skipped**, the
   change is written to `followers.txt` / `following.txt`, and all lists are
-  rebuilt at the end of the review — with a short log line.
+  rebuilt at the end of the review — with a short log line. A profile that no
+  longer exists (**"page not available"**) is likewise auto-skipped and
+  **purged from every list** (ground-truth, decisions, candidate CSVs) — the one
+  case where absence is treated as proof, since a dead profile is hard evidence.
+  The Run flows (unfollow / follow / mutuals) do the same when they open a
+  deleted profile.
 - **Resume** is also checkpointed per flow/scope; a decision is written
   immediately and the next few profiles are preloaded in background tabs.
 
