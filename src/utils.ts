@@ -2433,13 +2433,19 @@ async function reviewList(page: Page, ui: ReviewUI, scope: ReviewScope) {
     // oldest-reviewed-first. There it isn't needed: a reviewed decision gets
     // today's date and sorts to the end, so a fresh run naturally continues with
     // the still-stale ones at the top.
-    // Positional resume is for the CSV-ordered scopes only. "unmarked" is ordered
-    // stalest-first, and "unreviewed" already filters out everything you've
-    // decided (the ledger IS the resume) - so neither uses the checkpoint.
+    // Positional resume is for the "marked" (pending) scope only - the one you
+    // run over and over until it's empty, where picking up where you left off is
+    // what you want. The other scopes deliberately do NOT resume:
+    //   - "unmarked"   is ordered stalest-first (re-review your keeps/skips);
+    //   - "unreviewed" already filters out everything you've decided (the ledger
+    //                  IS the resume) - it's the explicit "stop & resume" option;
+    //   - "all"        means ALL of them, from the top, every time. Without this
+    //                  it would silently resume from the checkpoint and look
+    //                  identical to "unreviewed", which is confusing.
     const progressFile = scopedProgressFile(ui.progressFile, scope);
     let startIndex = 0;
     const last =
-        scope === "unmarked" || scope === "unreviewed"
+        scope === "unmarked" || scope === "unreviewed" || scope === "all"
             ? null
             : readProgress(progressFile);
     if (last) {
