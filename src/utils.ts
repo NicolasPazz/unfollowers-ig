@@ -73,6 +73,14 @@ const CIRCLE_CSV = "circle.csv"; // ranked output: conexiones;usuario;url;relaci
 const CIRCLE_FOLLOWBACK_CSV = "circle_follow_back.csv";
 const CIRCLE_COUNTS_FILE = "circle_counts.txt"; // running tally (usuario<TAB>count)
 const CIRCLE_SCANNED_FILE = "circle_scanned.txt"; // my mutuals already scraped (resume)
+// Review + run flow for the follow-back candidates. circle_follow.csv is a normal
+// marcado;usuario;url candidate list (ranked by circle count, opt-in: a fresh row
+// defaults to NOT follow), so you review it and only the ones you pick get
+// followed by the run. Picks survive a rebuild via CIRCLE_FOLLOW_PICKS_FILE.
+const CIRCLE_FOLLOW_CSV = "circle_follow.csv";
+const CIRCLE_FOLLOW_PICKS_FILE = "circle_follow_picks.txt";
+const REVIEWED_CIRCLE_FOLLOW_FILE = "reviewed_circle_follow.txt";
+const PROGRESS_CIRCLE_FOLLOW_FILE = "review_progress_circle_follow.txt";
 // Skip scraping the following-list of an account that itself follows more than
 // this (mass-followers / brands: noisy and very expensive). 0 disables the cap.
 const CIRCLE_MAX_FOLLOWING = 2000;
@@ -1028,6 +1036,36 @@ export async function getToFollow(prune = true): Promise<number> {
     );
 }
 
+// Candidate list for "follow back from my circle" = accounts that follow me, I
+// don't follow back, AND appeared in the circle scan (i.e. at least one of my
+// mutuals follows them), ranked by that circle count descending so the most
+// embedded candidates come first. Opt-in (defaultAct=false): a fresh candidate
+// is NOT marked to follow, so the run only follows the ones you pick in review.
+// Needs the circle scan to have run (circle_counts.txt); empty otherwise.
+export async function getCircleFollowCandidates(prune = true): Promise<number> {
+    const counts = readTally(CIRCLE_COUNTS_FILE);
+    return regenerateCandidates(
+        {
+            csvFile: CIRCLE_FOLLOW_CSV,
+            decisionFile: CIRCLE_FOLLOW_PICKS_FILE,
+            listName: "circle-follow-back",
+            choiceName: "follow",
+            compute: (following, followers) =>
+                [...followers]
+                    .filter((u) => !following.has(u) && (counts.get(u) ?? 0) > 0)
+                    .sort(
+                        (a, b) =>
+                            (counts.get(b) ?? 0) - (counts.get(a) ?? 0) ||
+                            a.localeCompare(b)
+                    ),
+            // Resolved once you actually follow them (then it drops off the list).
+            isResolved: (u, following, _followers) => following.has(u),
+            defaultAct: false,
+        },
+        prune
+    );
+}
+
 // Candidate list for "remove as follower" = ALL your current followers. Unlike
 // the unfollow/to-follow lists, a fresh follower defaults to KEEP (marcado
 // false): removing is the exception you pick during review, so an un-reviewed
@@ -1322,6 +1360,9 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
 
     persist();
     const { total, followBack } = buildCircleCsv(counts, username);
+    // Build the reviewable follow-back candidate list (ranked, opt-in) so it's
+    // ready for "Follow back from my circle".
+    await getCircleFollowCandidates(true);
     logger.info(
         `Circle ranking ready: ${total} account(s) in data/${CIRCLE_CSV} ` +
             `(${followBack} follow-back candidate(s) in data/${CIRCLE_FOLLOWBACK_CSV}).`
@@ -2382,14 +2423,18 @@ async function followUser(
     return "failed";
 }
 
-export async function followBack(page: Page) {
+export async function followBack(
+    page: Page,
+    csvFile: string = TO_FOLLOW_CSV,
+    listLabel = "to follow back"
+) {
     const stopUserName = STOP_USERNAME;
     const ig = new InstagramPage(page);
 
-    const csvPath = path.resolve("data", TO_FOLLOW_CSV);
+    const csvPath = path.resolve("data", csvFile);
     if (!fs.existsSync(csvPath)) {
         logger.error(
-            'You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.'
+            `You don't have a "${listLabel}" list yet. Build it first.`
         );
         return;
     }
@@ -2399,7 +2444,7 @@ export async function followBack(page: Page) {
         .split(/\r?\n/)
         .filter(Boolean);
     if (lines.length <= 1) {
-        logger.error('Your "to follow back" list is empty - nothing to do.');
+        logger.error(`Your "${listLabel}" list is empty - nothing to do.`);
         return;
     }
 
@@ -3160,6 +3205,66 @@ export async function reviewToFollow(
         },
         scope
     );
+}
+
+// Review the follow-back candidates discovered by the circle scan: accounts that
+// already follow you, you don't follow back, and that several of your mutuals
+// follow - ranked most-embedded first. "Follow" marks the pick, "Skip" leaves
+// them; opt-in, so the run only follows the ones you pick. Rebuilds the list
+// first from the latest scan + lists, then walks it.
+export async function reviewCircleFollow(
+    page: Page,
+    scope: ReviewScope = "all"
+) {
+    if (readTally(CIRCLE_COUNTS_FILE).size === 0) {
+        logger.error(
+            'No circle data yet. Run the Advanced step "Scan my circle" first.'
+        );
+        return;
+    }
+    // Rebuild from current scan + lists so new follow-backs drop off and fresh
+    // candidates appear; picks you already made survive via the picks file.
+    await getCircleFollowCandidates(true);
+
+    const csvPath = path.resolve("data", CIRCLE_FOLLOW_CSV);
+    await reviewList(
+        page,
+        {
+            csvFile: CIRCLE_FOLLOW_CSV,
+            decisionFile: CIRCLE_FOLLOW_PICKS_FILE,
+            reviewedFile: REVIEWED_CIRCLE_FOLLOW_FILE,
+            progressFile: PROGRESS_CIRCLE_FOLLOW_FILE,
+            missingMsg:
+                'No circle follow-back candidates yet. Run "Scan my circle" first.',
+            emptyMsg: "No circle follow-back candidates to review.",
+            heading: "Follow / Skip - circle follow-back (ranked)",
+            actions: [
+                { key: "yes", label: "Follow", color: "#17bf63", log: "Follow" },
+                { key: "no", label: "Skip", color: "#8899a6", log: "Skip" },
+            ],
+            // decisionHoldsAct = true: the picks file stores the ones to follow.
+            apply: (u, key) =>
+                updateMarcado(csvPath, u, key === "yes", CIRCLE_FOLLOW_PICKS_FILE, REVIEWED_CIRCLE_FOLLOW_FILE, true),
+            applyMany: (us, key) =>
+                markMany(csvPath, us, key === "yes", CIRCLE_FOLLOW_PICKS_FILE, REVIEWED_CIRCLE_FOLLOW_FILE, true),
+            // Valid here = they follow me AND I don't follow them yet.
+            verify: async (ig) => {
+                const r = await ig.relationshipSnapshot(TIMING.reviewVerifyTimeoutMs);
+                if (r.iFollow === "yes")
+                    return { ok: false, reason: "you already follow them", truth: { iFollowThem: true } };
+                if (r.theyFollowMe === "no")
+                    return { ok: false, reason: "they no longer follow you", truth: { followerOfMe: false } };
+                return { ok: true };
+            },
+        },
+        scope
+    );
+}
+
+// Run the circle follow-back: follow everyone you marked "Follow" in the circle
+// review. Same paced/capped/back-off machinery as the normal follow-back run.
+export async function runCircleFollow(page: Page) {
+    return followBack(page, CIRCLE_FOLLOW_CSV, "follow back from my circle");
 }
 
 // Which followers the remove review walks through:

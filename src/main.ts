@@ -11,6 +11,8 @@ import {
     getFollowing,
     getLikers,
     scanCircle,
+    reviewCircleFollow,
+    runCircleFollow,
     getUnfollowers,
     scrapeUntilStable,
     unfollow,
@@ -93,6 +95,8 @@ type Action =
     | { kind: "runUnfollow" }
     | { kind: "reviewFollow"; scope: ReviewScope; ghostMode: FollowGhostMode }
     | { kind: "runFollow" }
+    | { kind: "reviewCircleFollow"; scope: ReviewScope }
+    | { kind: "runCircleFollow" }
     | { kind: "reviewRemove"; group: RemoveGroup; scope: ReviewScope }
     | { kind: "runRemove" }
     | { kind: "reviewMutuals"; scope: ReviewScope; ghostsOnly: boolean }
@@ -244,15 +248,48 @@ async function followersMenu(): Promise<Action | null> {
   1) Follow them back
      Review who follows me that I don't follow, and follow the ones I pick.
 
-  2) Remove them as my follower
+  2) Follow back from my circle
+     Only the ones several of my mutuals also follow (needs "Scan my
+     circle"), ranked most-connected first - review and follow who I pick.
+
+  3) Remove them as my follower
      Make an account stop following me (Instagram's native "Remove
      follower" - it does NOT block them and does NOT change who I follow).
 
   b) Back`);
+        const c = await choose("Choose (1-3, b):", ["1", "2", "3", "b"]);
+        if (c === "b") return null;
+        const action =
+            c === "1"
+                ? await followMenu()
+                : c === "2"
+                ? await circleFollowMenu()
+                : await removeMenu();
+        if (action) return action;
+    }
+}
+
+// Job 3 -> 2: follow back the circle candidates (accounts your mutuals follow
+// that already follow you). Its own review + run so the picks are isolated from
+// the general follow-back list.
+async function circleFollowMenu(): Promise<Action | null> {
+    while (true) {
+        title("Follow back from my circle");
+        console.log(`
+  1) Review them one by one
+     Walk the candidates (ranked by how many of my mutuals follow them)
+     and pick who to follow. Nothing is followed here.
+
+  2) Run the follow now
+     Actually follows everyone I marked "follow" here (paced to stay
+     under Instagram's limits).
+
+  b) Back`);
         const c = await choose("Choose (1-2, b):", ["1", "2", "b"]);
         if (c === "b") return null;
-        const action = c === "1" ? await followMenu() : await removeMenu();
-        if (action) return action;
+        if (c === "2") return { kind: "runCircleFollow" };
+        const scope = await scopeMenu("circleFollow");
+        if (scope) return { kind: "reviewCircleFollow", scope };
     }
 }
 
@@ -409,11 +446,15 @@ async function mutualScopeMenu(): Promise<ReviewScope | null> {
 // Shared by the unfollow / follow / remove reviews: which accounts to go
 // through. Returns the scope, or null if the user chose "back".
 async function scopeMenu(
-    kind: "unfollow" | "follow" | "remove"
+    kind: "unfollow" | "follow" | "remove" | "circleFollow"
 ): Promise<ReviewScope | null> {
     const act =
-        kind === "unfollow" ? "unfollow" : kind === "follow" ? "follow" : "remove";
-    const other = kind === "follow" ? "skip" : "keep";
+        kind === "unfollow"
+            ? "unfollow"
+            : kind === "follow" || kind === "circleFollow"
+            ? "follow"
+            : "remove";
+    const other = kind === "follow" || kind === "circleFollow" ? "skip" : "keep";
     while (true) {
         title("Which accounts should I show you?");
         console.log(`
@@ -481,6 +522,10 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
             return reviewToFollow(page as Page, action.scope, action.ghostMode);
         case "runFollow":
             return followBack(page as Page);
+        case "reviewCircleFollow":
+            return reviewCircleFollow(page as Page, action.scope);
+        case "runCircleFollow":
+            return runCircleFollow(page as Page);
         case "reviewRemove":
             return reviewRemoveFollowers(page as Page, action.group, action.scope);
         case "runRemove":

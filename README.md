@@ -84,7 +84,7 @@ This opens an interactive menu, grouped by **who** the accounts are:
 ```
 1) Update my lists           Scan Instagram and rebuild every list below.
 2) People I follow           → Unfollow the ones who don't follow me back.
-3) People who follow me       → Follow them back, or remove them as a follower.
+3) People who follow me       → Follow them back, follow back from my circle, or remove them as a follower.
 4) Mutuals (we follow each other) → Unfollow, or cut the tie both ways.
 5) Summary                   How many accounts are in each list (no browser).
 0) Exit
@@ -136,6 +136,14 @@ resumable: progress lives in `circle_scanned.txt` + `circle_counts.txt`, so a
 rate-limit or a close just means re-running continues where it left off.
 Accounts that themselves follow more than a cap (default 2000, a `const` in
 `utils.ts`) are skipped as noise.
+
+Once you've scanned your circle, **People who follow me → Follow back from my
+circle** turns those follow-back candidates into an actionable flow: a **Review**
+step walks them ranked most-connected first (Follow / Skip, opt-in — nothing is
+followed unless you pick it), and a **Run** step follows the ones you picked,
+paced and capped like every other run. Its picks are kept separate from the
+general "Follow them back" list (`circle_follow.csv` + `circle_follow_picks.txt`),
+so running it only follows the circle accounts you chose.
 
 ### 2 — Unfollow people who don't follow me back
 
@@ -240,6 +248,7 @@ list — so you don't have to re-run "Update my lists" to see the effect.
 | `likers.txt` | Everyone who liked ≥1 of your posts (scraped, append-only union; a follower absent from it is a "ghost") |
 | `circle.csv` | Circle ranking (`conexiones;usuario;url;relacion`): how many of your mutuals follow each account |
 | `circle_follow_back.csv` | Follow-back candidates (`conexiones;usuario;url`): the `me-sigue` subset of the circle ranking (in your circle and already follow you) |
+| `circle_follow.csv` | Reviewable circle follow-back list (`marcado;usuario;url`, ranked, opt-in); `circle_follow_picks.txt` keeps your "follow" picks across rebuilds |
 | `circle_counts.txt` / `circle_scanned.txt` | Circle-scan running tally + which of your mutuals are already scanned (resume) |
 | `unfollowers.csv` | Unfollow candidates (`marcado;usuario;url`) |
 | `to_follow.csv` | Follow-back candidates |
