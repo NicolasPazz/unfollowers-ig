@@ -8,6 +8,7 @@ import {
     MAX_PER_HOUR,
     DAILY_RESET_HOUR,
     STOP_USERNAME,
+    IG_USERNAME,
     TIMING,
 } from "./config.ts";
 
@@ -1485,31 +1486,49 @@ export async function unfollow(page: Page) {
 //  Bulk remove-follower (make accounts stop following you)
 // ---------------------------------------------------------------------------
 
-// Outcome of trying to remove one follower (see InstagramPage.removeFollower).
-type RemoveResult =
-    | "removed"
-    | "unavailable"
-    | "action-blocked"
-    | "control-not-found"
-    | "failed";
+// Outcome of trying to remove one follower from YOUR followers list.
+type RemoveResult = "removed" | "not-in-list" | "action-blocked" | "failed";
 
-async function removeFollowerUser(
-    userName: string,
-    ig: InstagramPage
+// Opens your own followers list and scrolls until `user` shows up, then removes
+// them via the row's inline Remove button. Returns "not-in-list" if the account
+// isn't found after scrolling the whole list (they no longer follow you, or the
+// row was missed). Used by the mutuals "cut" flow for a single account; the bulk
+// remove flow scans the list once for many accounts at a time.
+async function removeOneViaFollowersList(
+    page: Page,
+    ig: InstagramPage,
+    myUsername: string,
+    user: string
 ): Promise<RemoveResult> {
-    logger.info(`Removing follower ${userName}...`);
-    await ig.openProfile(userName);
-    if (await ig.isActionBlocked()) return "action-blocked";
-    if (await ig.isProfileUnavailable()) {
-        logger.warn(`${userName}: profile not available - skipping.`);
-        return "unavailable";
-    }
     try {
-        return await ig.removeFollower();
+        await ig.openFollowersForRemoval(myUsername);
     } catch (err) {
-        if (await ig.isActionBlocked()) return "action-blocked";
+        if (err instanceof RateLimitError) {
+            logger.warn(err.message);
+            return "failed"; // keep for retry
+        }
         throw err;
     }
+    await ig.scrollListReset();
+    let stable = 0;
+    let lastSeen = -1;
+    const seen = new Set<string>();
+    for (let round = 0; round < TIMING.scrollMaxRounds; round++) {
+        const visible = await ig.visibleListUsernames();
+        for (const u of visible) seen.add(u);
+        if (visible.includes(user)) {
+            return ig.removeFollowerFromRow(user);
+        }
+        const atBottom = await ig.scrollListStep();
+        if (seen.size !== lastSeen) {
+            lastSeen = seen.size;
+            stable = 0;
+        } else if (atBottom) {
+            stable++;
+            if (stable >= TIMING.scrollStableRounds) break;
+        }
+    }
+    return "not-in-list";
 }
 
 export async function runRemoveFollowers(page: Page) {
@@ -1526,20 +1545,29 @@ export async function runRemoveFollowers(page: Page) {
         .readFileSync(csvPath, "utf-8")
         .split(/\r?\n/)
         .filter(Boolean);
-    const usersToRemove = lines
+    const marked = lines
         .slice(1)
         .map((l) => l.split(";"))
         .filter((c) => (c[0]?.trim().toLowerCase() ?? "") === "true" && c[1])
         .map((c) => c[1] as string);
-    if (usersToRemove.length === 0) {
+    if (marked.length === 0) {
         logger.error(
             'No followers are marked to remove. Pick some in "Review" first.'
         );
         return;
     }
-    logger.info(`${usersToRemove.length} follower(s) marked to remove.`);
+    if (!IG_USERNAME) {
+        logger.error(
+            "IG_USERNAME is not set in .env - can't open your followers list to remove from."
+        );
+        return;
+    }
+
+    const remaining = new Set(marked);
+    const total = remaining.size;
+    logger.info(`${total} follower(s) marked to remove.`);
     logger.info(
-        `Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective removals only).`
+        `Pace ~${MAX_PER_HOUR}/h, cap ${MAX_PER_DAY}/day (effective removals only). Removing from your Followers list.`
     );
 
     const removeFromCsv = (user: string) => {
@@ -1558,79 +1586,149 @@ export async function runRemoveFollowers(page: Page) {
 
     let blockSleeps = 0;
     let changed = false;
-    let i = 0;
-    while (i < usersToRemove.length) {
-        let waitMs: number;
-        while (
-            (waitMs = msUntilCapResets()) > 0
-        ) {
-            await longSleep(
-                page,
-                waitMs,
-                `Daily cap of ${MAX_PER_DAY} effective actions reached; resuming at ${RESET_LABEL}.`
-            );
-        }
 
-        const user = usersToRemove[i] as string;
-        let result: RemoveResult;
+    // Each pass re-opens your Followers list and scrolls it top-to-bottom,
+    // removing every still-pending account it comes across (the real Instagram
+    // "Remove" button lives on these rows). After a full pass that removes nobody
+    // - the rest aren't reachable in the list - we stop and log who's left. A
+    // pass that removes some but not all is followed by another pass, so a few
+    // accounts missed by the virtualized list get a second chance.
+    while (remaining.size > 0) {
+        let removedThisPass = 0;
+        let reopen = false; // a long sleep parked the browser; rescan from the top
+
+        logger.info(`Scanning your Followers list; ${remaining.size} still to remove.`);
         try {
-            result = await removeFollowerUser(user, ig);
+            await ig.openFollowersForRemoval(IG_USERNAME);
         } catch (err) {
-            logger.error(
-                `${user}: unexpected error (${
-                    (err as Error).message.split("\n")[0]
-                }) - keeping for retry, continuing.`
-            );
-            result = "failed";
-        }
-
-        if (result === "action-blocked") {
-            blockSleeps++;
-            if (blockSleeps > MAX_BLOCK_SLEEPS) {
-                logger.error(
-                    `Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits - stopping. Check the account manually before retrying.`
-                );
+            if (err instanceof RateLimitError) {
+                logger.error(err.message);
                 break;
             }
-            await longSleep(
-                page,
-                withJitter(BLOCK_BACKOFF_MS),
-                `Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${user}.`
-            );
-            continue;
+            throw err;
         }
-        blockSleeps = 0;
+        await ig.scrollListReset();
 
-        if (result === "control-not-found") {
-            logger.warn(
-                `${user}: couldn't find Instagram's "Remove follower" control - keeping to retry. If this keeps happening, the selector needs updating (tell me).`
-            );
-        }
+        const skipThisPass = new Set<string>(); // visible but couldn't remove now
+        const seen = new Set<string>();
+        let lastSeen = -1;
+        let stable = 0;
 
-        // Keep "failed"/"control-not-found" to retry; drop resolved ones.
-        if (result === "removed" || result === "unavailable") removeFromCsv(user);
-        if (result === "removed") {
-            // Clear the pick too, so a later list rebuild won't re-add the row.
-            setDecision(REMOVE_PICKS_FILE, user, false);
-            recordAction(REMOVE_HISTORY_FILE);
-            // Keep the ground truth current: they no longer follow me.
-            setMembership(FOLLOWERS_FILE, user, false);
-            changed = true;
-        }
+        for (let round = 0; round < TIMING.scrollMaxRounds && !reopen; round++) {
+            // Remove every target currently rendered, one at a time (the list
+            // re-flows after each removal, so re-read what's visible each time).
+            for (;;) {
+                const visible = await ig.visibleListUsernames();
+                for (const u of visible) seen.add(u);
+                const target = visible.find(
+                    (u) => remaining.has(u) && !skipThisPass.has(u)
+                );
+                if (!target) break;
 
-        logger.info(`Done with ${user} (${result}).`);
-        i++;
+                // Daily cap: park and wait for the reset, then rescan from the
+                // top (parking navigates away and closes the modal).
+                if (msUntilCapResets() > 0) {
+                    let w: number;
+                    while ((w = msUntilCapResets()) > 0) {
+                        await longSleep(
+                            page,
+                            w,
+                            `Daily cap of ${MAX_PER_DAY} effective actions reached; resuming at ${RESET_LABEL}.`
+                        );
+                    }
+                    reopen = true;
+                    break;
+                }
 
-        // Pace only after an effective removal; skips cost nothing.
-        if (result === "removed") {
-            const sleepMs = getRandomSleepMs();
-            if (sleepMs > 0) {
-                logger.info(`Waiting ${(sleepMs / 60000).toFixed(2)} minutes...`);
-                await page.waitForTimeout(sleepMs);
+                let res: RemoveResult;
+                try {
+                    res = await ig.removeFollowerFromRow(target);
+                } catch (err) {
+                    logger.error(
+                        `${target}: unexpected error (${
+                            (err as Error).message.split("\n")[0]
+                        }) - will retry.`
+                    );
+                    res = "failed";
+                }
+
+                if (res === "action-blocked") {
+                    blockSleeps++;
+                    if (blockSleeps > MAX_BLOCK_SLEEPS) {
+                        logger.error(
+                            `Still action-blocked after ${MAX_BLOCK_SLEEPS} long waits - stopping. Check the account manually before retrying.`
+                        );
+                        if (changed) await refreshDerivedLists();
+                        return;
+                    }
+                    await longSleep(
+                        page,
+                        withJitter(BLOCK_BACKOFF_MS),
+                        `Instagram action-blocked us (back-off ${blockSleeps}/${MAX_BLOCK_SLEEPS}); will retry ${target}.`
+                    );
+                    reopen = true;
+                    break;
+                }
+                blockSleeps = 0;
+
+                if (res === "removed") {
+                    remaining.delete(target);
+                    removeFromCsv(target);
+                    // Clear the pick too, so a later list rebuild won't re-add it.
+                    setDecision(REMOVE_PICKS_FILE, target, false);
+                    recordAction(REMOVE_HISTORY_FILE);
+                    // Keep the ground truth current: they no longer follow me.
+                    setMembership(FOLLOWERS_FILE, target, false);
+                    changed = true;
+                    removedThisPass++;
+                    logger.info(`Removed ${target} (${total - remaining.size}/${total}).`);
+                    // Pace only after an effective removal.
+                    const sleepMs = getRandomSleepMs();
+                    if (sleepMs > 0) {
+                        logger.info(
+                            `Waiting ${(sleepMs / 60000).toFixed(2)} minutes...`
+                        );
+                        await page.waitForTimeout(sleepMs);
+                    }
+                } else {
+                    // "not-in-list" (row has no Remove button) or "failed" (didn't
+                    // confirm): can't act on it now. Skip it for THIS pass so we
+                    // don't loop on it; it stays marked and is retried next pass,
+                    // or logged at the end if it never becomes removable.
+                    skipThisPass.add(target);
+                    logger.warn(
+                        res === "not-in-list"
+                            ? `${target}: no Remove button on the row (deactivated/private, or already gone) - skipping this pass.`
+                            : `${target}: remove didn't confirm - will retry in another pass.`
+                    );
+                }
+
+                if (remaining.size === 0) break;
+            }
+
+            if (reopen || remaining.size === 0) break;
+
+            const atBottom = await ig.scrollListStep();
+            if (seen.size !== lastSeen) {
+                lastSeen = seen.size;
+                stable = 0;
+            } else if (atBottom) {
+                stable++;
+                if (stable >= TIMING.scrollStableRounds) break;
             }
         }
+
+        if (reopen) continue; // a sleep happened: start a fresh scan
+        if (removedThisPass === 0) break; // a full scan removed nobody: stop
     }
 
+    if (remaining.size > 0) {
+        logger.warn(
+            `Couldn't remove ${remaining.size} account(s) - not reachable in your Followers list after scrolling: ${[
+                ...remaining,
+            ].join(", ")}. They stay marked; re-run after an "Update my lists" if you expect them there.`
+        );
+    }
     logger.info("Remove-follower process finished.");
     if (changed) await refreshDerivedLists();
 }
@@ -1741,7 +1839,12 @@ export async function runMutuals(page: Page) {
             // Step 2: for "cut", also remove them as a follower.
             if (estado === "cut" && !keep) {
                 await waitCap();
-                const r2 = await removeFollowerUser(user, ig);
+                const r2 = await removeOneViaFollowersList(
+                    page,
+                    ig,
+                    IG_USERNAME,
+                    user
+                );
                 if (r2 === "action-blocked") {
                     blockSleeps++;
                     if (blockSleeps > MAX_BLOCK_SLEEPS) {
@@ -1763,11 +1866,13 @@ export async function runMutuals(page: Page) {
                     setMembership(FOLLOWERS_FILE, user, false); // they no longer follow me
                     changed = true;
                     await pace();
-                } else if (r2 === "control-not-found") {
-                    logger.warn(
-                        `${user}: unfollowed, but couldn't find the "Remove follower" control - leaving them as a follower; keeping to retry the removal. Tell me if this persists.`
+                } else if (r2 === "not-in-list") {
+                    // After unfollowing, they weren't found in your followers
+                    // list - they don't follow you back, so there's nothing left
+                    // to remove. The "cut" is effectively complete.
+                    logger.info(
+                        `${user}: not in your followers list (they don't follow you back) - nothing to remove.`
                     );
-                    keep = true;
                 } else if (r2 === "failed") {
                     keep = true;
                 }

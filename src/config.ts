@@ -3,6 +3,10 @@ import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// Your Instagram handle (read from .env). Required: main.ts throws on startup
+// if it's missing. Used to open YOUR OWN followers list when removing followers.
+export const IG_USERNAME = (process.env.IG_USERNAME ?? "").trim();
+
 // Rate-limit knobs for the bulk unfollow (read from .env).
 export const MAX_PER_DAY = Number(process.env.MAX_PER_DAY);
 export const MAX_PER_HOUR = Number(process.env.MAX_PER_HOUR);

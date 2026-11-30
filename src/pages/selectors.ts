@@ -119,7 +119,16 @@ export const TEXT = {
     removeFollower: /eliminar seguidor|quitar seguidor|remove follower/i,
 
     // The confirm button in the "Remove this follower?" dialog that follows.
-    removeConfirm: /^(eliminar|quitar|remove)$/i,
+    removeConfirm: /^(eliminar|suprimir|quitar|remove)$/i,
+
+    // The inline Remove button on each row of YOUR OWN followers list, and the
+    // confirm button in the dialog it opens. Instagram's Spanish UI labels it
+    // "Suprimir" on some builds and "Eliminar" on others, so match both.
+    removeFollowerRowButton: /^(suprimir|eliminar|quitar|remove)$/i,
+
+    // The Cancel button. Only the confirm dialog has one (the followers-list
+    // rows don't), so it's how we tell that dialog apart from the list itself.
+    cancel: /^(cancelar|cancel)$/i,
 
     // The "Follows you" / "Te sigue" chip shown on a profile that follows you.
     // Used to verify a removal took effect (the chip disappears).

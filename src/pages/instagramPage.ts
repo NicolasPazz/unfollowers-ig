@@ -695,69 +695,175 @@ export class InstagramPage {
         return texts.some((t) => TEXT.followsYou.test(t));
     }
 
-    // Uses Instagram's NATIVE "Remove follower" (makes the account stop following
-    // you; it does NOT block them and does NOT change who you follow). Opens the
-    // profile "..." menu, clicks the Remove-follower entry, confirms, and checks
-    // the "Follows you" chip is gone. Returns:
-    //   "removed"           -> the remove item was clicked, confirmed and verified
-    //   "control-not-found" -> no "Remove follower" entry (IG UI variant, or they
-    //                          don't actually follow you); caller keeps the row
-    //   "action-blocked"    -> Instagram's action-block dialog appeared
-    //   "failed"            -> the menu/confirm didn't behave as expected
-    //
-    // NOTE: the exact location of this control varies by Instagram version. If it
-    // is never found in practice, adjust SELECTORS.profileOptionsButton /
-    // SELECTORS.menuItem / TEXT.removeFollower, or fall back to a soft-block.
-    async removeFollower(): Promise<
-        "removed" | "control-not-found" | "action-blocked" | "failed"
-    > {
-        // Open the "..." options menu.
-        try {
-            await this.page
-                .locator(SELECTORS.profileOptionsButton)
-                .first()
-                .click({ timeout: TIMING.followStateTimeoutMs });
-        } catch {
-            if (await this.isActionBlocked()) return "action-blocked";
-            return "control-not-found";
-        }
+    // Instagram's native "Remove follower" lives in YOUR OWN followers list, as
+    // an inline "Suprimir"/"Eliminar"/"Remove" button on each row - NOT in the
+    // other profile's "..." menu. So removals are driven from the followers
+    // modal: open it (openFollowersForRemoval), scroll through it (scrollListStep
+    // / visibleListUsernames), and remove a row by username (removeFollowerFromRow).
 
-        // Find the "Remove follower" entry in the menu that just opened.
-        const item = this.page
-            .locator(SELECTORS.menuItem)
-            .filter({ hasText: TEXT.removeFollower })
-            .first();
+    // Opens YOUR followers list ready for removals: navigates to your profile,
+    // opens the followers modal and waits for its first rows. Unlike
+    // openFollowersList it does NOT pre-scroll to the bottom (removals scroll it
+    // incrementally). Throws RateLimitError if Instagram 429s the list fetch or
+    // degrades it to the "Suggestions for you" fallback.
+    async openFollowersForRemoval(username: string): Promise<void> {
+        await this.openProfile(username);
+
+        let rateLimitedUrl: string | null = null;
+        const onResponse = (resp: Response) => {
+            try {
+                if (resp.status() === 429 && LIST_FETCH_URL.test(resp.url())) {
+                    rateLimitedUrl = resp.url();
+                }
+            } catch {
+                /* ignore malformed response events */
+            }
+        };
+        this.page.on("response", onResponse);
         try {
-            await item.waitFor({
+            await this.page.waitForSelector(SELECTORS.followersLink, {
+                timeout: TIMING.listWaitMs,
+            });
+            await this.page.click(SELECTORS.followersLink);
+            await this.page
+                .waitForSelector(SELECTORS.listUsernameLinks, {
+                    timeout: TIMING.listWaitMs,
+                })
+                .catch(() => {});
+            await this.page.waitForTimeout(TIMING.listModalSettleMs);
+            if (rateLimitedUrl || (await this.isSuggestionsFallback())) {
+                throw new RateLimitError(
+                    "Instagram rate-limited your followers list (429 / 'Suggestions for you'). Wait a few hours before trying again."
+                );
+            }
+        } finally {
+            this.page.off("response", onResponse);
+        }
+    }
+
+    // Usernames of the rows CURRENTLY in the open followers modal (suggestion
+    // rows filtered out, same as the scraper). Because the list is virtualized,
+    // this is only what's rendered right now - scroll to see more.
+    async visibleListUsernames(): Promise<string[]> {
+        const set = new Set<string>();
+        this.addHrefsToSet(await this.collectRowHrefs(), set);
+        return Array.from(set);
+    }
+
+    // Scrolls the open list modal down one step. Returns whether it reached the
+    // bottom. Mirrors the scroller-finding logic used by the full scrape scroll.
+    async scrollListStep(): Promise<boolean> {
+        const atBottom = await this.page.evaluate((dialogSel: string) => {
+            const dialog = document.querySelector(dialogSel);
+            if (!dialog) return true;
+            const scrollers = Array.from(
+                dialog.querySelectorAll<HTMLElement>("*")
+            ).filter((el) => {
+                const oy = getComputedStyle(el).overflowY;
+                return (
+                    (oy === "auto" || oy === "scroll") &&
+                    el.scrollHeight > el.clientHeight + 50
+                );
+            });
+            const s = scrollers.sort(
+                (a, b) => b.scrollHeight - a.scrollHeight
+            )[0];
+            if (!s) return false;
+            s.scrollTop = s.scrollHeight;
+            return s.scrollTop + s.clientHeight >= s.scrollHeight - 5;
+        }, SELECTORS.listDialog);
+        await this.page.waitForTimeout(TIMING.scrollStepMs);
+        return atBottom;
+    }
+
+    // Scrolls the open list modal back to the top (start of a fresh pass).
+    async scrollListReset(): Promise<void> {
+        await this.page.evaluate((dialogSel: string) => {
+            const dialog = document.querySelector(dialogSel);
+            if (!dialog) return;
+            const scrollers = Array.from(
+                dialog.querySelectorAll<HTMLElement>("*")
+            ).filter((el) => {
+                const oy = getComputedStyle(el).overflowY;
+                return (
+                    (oy === "auto" || oy === "scroll") &&
+                    el.scrollHeight > el.clientHeight + 50
+                );
+            });
+            const s = scrollers.sort(
+                (a, b) => b.scrollHeight - a.scrollHeight
+            )[0];
+            if (s) s.scrollTop = 0;
+        }, SELECTORS.listDialog);
+        await this.page.waitForTimeout(TIMING.scrollStepMs);
+    }
+
+    // Removes one follower by clicking the inline Remove button on THEIR row in
+    // the open followers modal, then confirming. The row must be currently
+    // rendered (scroll to it first). Returns:
+    //   "removed"        -> clicked remove, confirmed, and the row's button is gone
+    //   "not-in-list"    -> the row has no Remove button (deactivated/private, or
+    //                       not really a follower row); nothing to click
+    //   "action-blocked" -> Instagram's action-block dialog appeared
+    //   "failed"         -> clicked but it didn't confirm (button still there)
+    async removeFollowerFromRow(
+        username: string
+    ): Promise<"removed" | "not-in-list" | "action-blocked" | "failed"> {
+        const row = this.page
+            .locator(SELECTORS.listRow)
+            .filter({ has: this.page.locator(`a[href="/${username}/"]`) })
+            .first();
+        const rowButton = () =>
+            row
+                .locator('[role="button"], button')
+                .filter({ hasText: TEXT.removeFollowerRowButton })
+                .first();
+
+        const btn = rowButton();
+        try {
+            await btn.waitFor({
                 state: "visible",
-                timeout: TIMING.listModalSettleMs * 4,
+                timeout: TIMING.buttonPollIntervalMs * 4,
             });
         } catch {
-            // No such entry: leave the page clean and report it, don't guess.
-            await this.page.keyboard.press("Escape").catch(() => {});
             if (await this.isActionBlocked()) return "action-blocked";
-            return "control-not-found";
+            return "not-in-list";
         }
+        await btn.scrollIntoViewIfNeeded().catch(() => {});
+        await btn.click().catch(() => {});
 
-        await item.click().catch(() => {});
-
-        // Confirm dialog: a "Remove"/"Eliminar" button.
-        try {
-            await this.page
-                .locator(`${SELECTORS.dialog} button`)
-                .filter({ hasText: TEXT.removeConfirm })
-                .last()
-                .click({ timeout: TIMING.actionConfirmTimeoutMs });
-        } catch {
-            if (await this.isActionBlocked()) return "action-blocked";
-            return "failed";
-        }
+        // The confirm dialog is the one that has BOTH a Cancel button and a
+        // Remove button (the followers list rows have a Remove button but no
+        // Cancel, so this tells the two apart). Click its Remove button.
+        const confirmDialog = this.page
+            .locator(SELECTORS.dialog)
+            .filter({
+                has: this.page
+                    .locator('button, [role="button"]')
+                    .filter({ hasText: TEXT.cancel }),
+            })
+            .filter({
+                has: this.page
+                    .locator('button, [role="button"]')
+                    .filter({ hasText: TEXT.removeFollowerRowButton }),
+            })
+            .last();
+        await confirmDialog
+            .locator('button, [role="button"]')
+            .filter({ hasText: TEXT.removeFollowerRowButton })
+            .last()
+            .click({ timeout: TIMING.actionConfirmTimeoutMs })
+            .catch(() => {
+                /* no confirm dialog (some builds remove inline) - verify below */
+            });
 
         if (await this.isActionBlocked()) return "action-blocked";
 
-        // Verify: the "Follows you" chip should be gone. The chip can be briefly
-        // cached, so a still-present chip is not treated as a hard failure here.
+        // Verify: the row's Remove button should be gone now.
         await this.page.waitForTimeout(TIMING.scrollEndSettleMs);
-        return "removed";
+        const stillThere = await rowButton()
+            .count()
+            .catch(() => 0);
+        return stillThere > 0 ? "failed" : "removed";
     }
 }

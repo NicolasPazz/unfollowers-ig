@@ -121,7 +121,12 @@ still marked.
   **not** block them and does **not** change who you follow). The candidate list
   is *all your followers*, defaulting to **Keep**, so an un-reviewed run never
   removes anyone. Review by group — **all followers**, **fans** (followers you
-  don't follow back), or your **skip list** — then Run.
+  don't follow back), or your **skip list** — then Run. The Run opens **your own
+  Followers list** and clicks the inline **Remove** button on each marked row
+  (that's where Instagram puts the control — not in the other profile's "…"
+  menu). It scrolls the list top-to-bottom removing the pending accounts, then
+  makes another pass to catch any the virtualized list skipped, and finally logs
+  anyone it couldn't reach.
 
 ### 4 — Mutuals (we follow each other)
 
@@ -157,11 +162,14 @@ the bar captures clicks.
 
 ## Running actions (unfollow / follow / remove / mutuals)
 
-Each Run processes the rows marked to act on, in order, and for each account:
-pre-checks the real button state (skips stale rows), performs the UI action,
-confirms by the button flipping (polling the label, since Instagram shows no
-popup), then paces `~3600/MAX_PER_HOUR` s (±20% jitter) **after an effective
-action only**. Effective actions are timestamped in a per-type history log
+Each Run processes the rows marked to act on and for each account performs the
+UI action, then paces `~3600/MAX_PER_HOUR` s (±20% jitter) **after an effective
+action only**. Unfollow / follow-back / mutuals open each profile and click its
+follow button, confirming by the label flipping (Instagram shows no popup).
+**Remove-as-follower** is different: it opens *your own Followers list* and
+clicks the inline Remove button on each marked row, confirming in the dialog
+that follows — scrolling the list, with one retry pass for rows the virtualized
+list skipped, and logging anyone left unreachable. Effective actions are timestamped in a per-type history log
 (`unfollow_history.log` / `follow_history.log` / `remove_history.log`) so the
 daily cap survives restarts. Failures stay in the list to retry; resolved rows
 are dropped.
