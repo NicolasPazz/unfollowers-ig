@@ -81,11 +81,24 @@ const CIRCLE_FOLLOW_CSV = "circle_follow.csv";
 const CIRCLE_FOLLOW_PICKS_FILE = "circle_follow_picks.txt";
 const REVIEWED_CIRCLE_FOLLOW_FILE = "reviewed_circle_follow.txt";
 const PROGRESS_CIRCLE_FOLLOW_FILE = "review_progress_circle_follow.txt";
+// Parallel "discover" flow: circle accounts you DON'T follow and that DON'T
+// follow you yet (the `nuevo` ones) - pure discovery, ranked by circle count.
+// Same opt-in review+run shape as the follow-back list, just a different source.
+const CIRCLE_DISCOVER_CSV = "circle_discover.csv";
+const CIRCLE_DISCOVER_PICKS_FILE = "circle_discover_picks.txt";
+const REVIEWED_CIRCLE_DISCOVER_FILE = "reviewed_circle_discover.txt";
+const PROGRESS_CIRCLE_DISCOVER_FILE = "review_progress_circle_discover.txt";
 // Skip scraping the following-list of an account that itself follows more than
 // this (mass-followers / brands: noisy and very expensive). 0 disables the cap.
 const CIRCLE_MAX_FOLLOWING = 2000;
-// Pause between scraping one source account's following-list and the next.
-const CIRCLE_BETWEEN_MS = 1500;
+// Pause between scraping one source account's following-list and the next
+// (jittered at use, so it never looks robotic).
+const CIRCLE_BETWEEN_MS = 2500;
+// Every this many accounts scanned, take a longer rest so a long scan doesn't
+// hammer Instagram non-stop (reads get rate-limited / soft-blocked too).
+const CIRCLE_REST_EVERY = 15;
+// How long that periodic rest lasts (jittered). ~3 min.
+const CIRCLE_REST_MS = 3 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 //  Scraping: followers / following / unfollowers
@@ -1066,6 +1079,40 @@ export async function getCircleFollowCandidates(prune = true): Promise<number> {
     );
 }
 
+// Candidate list for "discover from my circle" = accounts that appeared in the
+// circle scan that I DON'T follow and that DON'T follow me yet (the `nuevo`
+// ones), ranked by circle count descending. Pure discovery (following one is a
+// cold follow, not a follow-back). Opt-in, same shape as the follow-back list.
+export async function getCircleDiscoverCandidates(prune = true): Promise<number> {
+    const counts = readTally(CIRCLE_COUNTS_FILE);
+    return regenerateCandidates(
+        {
+            csvFile: CIRCLE_DISCOVER_CSV,
+            decisionFile: CIRCLE_DISCOVER_PICKS_FILE,
+            listName: "circle-discover",
+            choiceName: "follow",
+            compute: (following, followers) =>
+                [...counts.keys()]
+                    .filter(
+                        (u) =>
+                            u &&
+                            !following.has(u) &&
+                            !followers.has(u) &&
+                            (counts.get(u) ?? 0) > 0
+                    )
+                    .sort(
+                        (a, b) =>
+                            (counts.get(b) ?? 0) - (counts.get(a) ?? 0) ||
+                            a.localeCompare(b)
+                    ),
+            // Resolved once you follow them (then it drops off the list).
+            isResolved: (u, following, _followers) => following.has(u),
+            defaultAct: false,
+        },
+        prune
+    );
+}
+
 // Candidate list for "remove as follower" = ALL your current followers. Unlike
 // the unfollow/to-follow lists, a fresh follower defaults to KEEP (marcado
 // false): removing is the exception you pick during review, so an un-reviewed
@@ -1329,7 +1376,20 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
                     `Scanned ${done}/${sources.length}; ${counts.size} distinct accounts seen so far.`
                 );
             }
-            await page.waitForTimeout(CIRCLE_BETWEEN_MS);
+            // Periodic longer rest so a long read-heavy scan doesn't hammer
+            // Instagram non-stop (reads get soft-blocked too). Skip it on the
+            // very last one. Progress is already persisted above.
+            if (done % CIRCLE_REST_EVERY === 0 && i < sources.length) {
+                persist();
+                const restMs = withJitter(CIRCLE_REST_MS);
+                await longSleep(
+                    page,
+                    restMs,
+                    `Taking a ~${Math.round(restMs / 60000)} min break to stay under Instagram's radar (scanned ${done}/${sources.length}); I'll continue automatically - you can leave this running.`
+                );
+            } else {
+                await page.waitForTimeout(withJitter(CIRCLE_BETWEEN_MS));
+            }
         } catch (err) {
             if (err instanceof RateLimitError) {
                 persist(); // keep progress before the wait
@@ -1360,9 +1420,10 @@ export async function scanCircle(page: Page, username: string): Promise<void> {
 
     persist();
     const { total, followBack } = buildCircleCsv(counts, username);
-    // Build the reviewable follow-back candidate list (ranked, opt-in) so it's
-    // ready for "Follow back from my circle".
+    // Build the reviewable candidate lists (ranked, opt-in) so they're ready for
+    // "Follow back from my circle" and "Discover from my circle".
     await getCircleFollowCandidates(true);
+    await getCircleDiscoverCandidates(true);
     logger.info(
         `Circle ranking ready: ${total} account(s) in data/${CIRCLE_CSV} ` +
             `(${followBack} follow-back candidate(s) in data/${CIRCLE_FOLLOWBACK_CSV}).`
@@ -3265,6 +3326,62 @@ export async function reviewCircleFollow(
 // review. Same paced/capped/back-off machinery as the normal follow-back run.
 export async function runCircleFollow(page: Page) {
     return followBack(page, CIRCLE_FOLLOW_CSV, "follow back from my circle");
+}
+
+// Review the DISCOVERY candidates from the circle scan: accounts that several of
+// your mutuals follow, that you don't follow and that don't follow you yet -
+// ranked most-connected first. "Follow" marks the pick, "Skip" leaves them.
+// Opt-in, so the run only follows the ones you pick.
+export async function reviewCircleDiscover(
+    page: Page,
+    scope: ReviewScope = "all"
+) {
+    if (readTally(CIRCLE_COUNTS_FILE).size === 0) {
+        logger.error(
+            'No circle data yet. Run the Advanced step "Scan my circle" first.'
+        );
+        return;
+    }
+    await getCircleDiscoverCandidates(true);
+
+    const csvPath = path.resolve("data", CIRCLE_DISCOVER_CSV);
+    await reviewList(
+        page,
+        {
+            csvFile: CIRCLE_DISCOVER_CSV,
+            decisionFile: CIRCLE_DISCOVER_PICKS_FILE,
+            reviewedFile: REVIEWED_CIRCLE_DISCOVER_FILE,
+            progressFile: PROGRESS_CIRCLE_DISCOVER_FILE,
+            missingMsg:
+                'No circle discovery candidates yet. Run "Scan my circle" first.',
+            emptyMsg: "No circle discovery candidates to review.",
+            heading: "Follow / Skip - circle discovery (ranked)",
+            actions: [
+                { key: "yes", label: "Follow", color: "#17bf63", log: "Follow" },
+                { key: "no", label: "Skip", color: "#8899a6", log: "Skip" },
+            ],
+            // decisionHoldsAct = true: the picks file stores the ones to follow.
+            apply: (u, key) =>
+                updateMarcado(csvPath, u, key === "yes", CIRCLE_DISCOVER_PICKS_FILE, REVIEWED_CIRCLE_DISCOVER_FILE, true),
+            applyMany: (us, key) =>
+                markMany(csvPath, us, key === "yes", CIRCLE_DISCOVER_PICKS_FILE, REVIEWED_CIRCLE_DISCOVER_FILE, true),
+            // Valid here = I don't already follow them. They need NOT follow me
+            // (that's the whole point of discovery); only skip if I follow them.
+            verify: async (ig) => {
+                const r = await ig.relationshipSnapshot(TIMING.reviewVerifyTimeoutMs);
+                if (r.iFollow === "yes")
+                    return { ok: false, reason: "you already follow them", truth: { iFollowThem: true } };
+                return { ok: true };
+            },
+        },
+        scope
+    );
+}
+
+// Run the circle discovery follow: follow everyone you marked "Follow" in the
+// discovery review. Same paced/capped/back-off machinery as the follow-back run.
+export async function runCircleDiscover(page: Page) {
+    return followBack(page, CIRCLE_DISCOVER_CSV, "discover from my circle");
 }
 
 // Which followers the remove review walks through:
