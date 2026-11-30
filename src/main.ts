@@ -27,6 +27,7 @@ import {
     summaryLines,
     type ReviewScope,
     type RemoveGroup,
+    type FollowGhostMode,
 } from "./utils.ts";
 
 const userName = process.env.IG_USERNAME;
@@ -88,7 +89,7 @@ type Action =
     | { kind: "rebuildMutuals" }
     | { kind: "reviewUnfollow"; scope: ReviewScope }
     | { kind: "runUnfollow" }
-    | { kind: "reviewFollow"; scope: ReviewScope }
+    | { kind: "reviewFollow"; scope: ReviewScope; ghostMode: FollowGhostMode }
     | { kind: "runFollow" }
     | { kind: "reviewRemove"; group: RemoveGroup; scope: ReviewScope }
     | { kind: "runRemove" }
@@ -267,8 +268,30 @@ async function followMenu(): Promise<Action | null> {
         const c = await choose("Choose (1-2, b):", ["1", "2", "b"]);
         if (c === "b") return null;
         if (c === "2") return { kind: "runFollow" };
+        const ghostMode = await followGhostMenu();
+        if (!ghostMode) continue;
         const scope = await scopeMenu("follow");
-        if (scope) return { kind: "reviewFollow", scope };
+        if (scope) return { kind: "reviewFollow", scope, ghostMode };
+    }
+}
+
+// Which fans (followers I don't follow back) to walk through in the follow-back
+// review: everyone, only the ones who liked a post (worth following back), or
+// only the ghosts. Returns null if the user chose "back".
+async function followGhostMenu(): Promise<FollowGhostMode | null> {
+    while (true) {
+        title("Which fans should I show you?");
+        console.log(`
+  1) All of them
+  2) Only "non-ghosts"   (they liked at least one of my posts)
+  3) Only "ghosts"       (never liked a post)
+
+  b) Back`);
+        const c = await choose("Choose (1-3, b):", ["1", "2", "3", "b"]);
+        if (c === "1") return "all";
+        if (c === "2") return "nonghosts";
+        if (c === "3") return "ghosts";
+        return null; // "b"
     }
 }
 
@@ -348,13 +371,15 @@ async function groupMenu(): Promise<RemoveGroup | null> {
   2) Only "fans"            (followers I don't follow back)
   3) Only my skip list      (ones I marked "skip" when following back)
   4) Only "ghosts"          (followers who never liked a post)
+  5) Only "ghost fans"      (never liked AND I don't follow back)
 
   b) Back`);
-        const c = await choose("Choose (1-4, b):", ["1", "2", "3", "4", "b"]);
+        const c = await choose("Choose (1-5, b):", ["1", "2", "3", "4", "5", "b"]);
         if (c === "1") return "all";
         if (c === "2") return "fans";
         if (c === "3") return "skip";
         if (c === "4") return "ghosts";
+        if (c === "5") return "ghostfans";
         return null; // "b"
     }
 }
@@ -445,7 +470,7 @@ async function runAction(action: Action, page: Page | null): Promise<void> {
         case "runUnfollow":
             return unfollow(page as Page);
         case "reviewFollow":
-            return reviewToFollow(page as Page, action.scope);
+            return reviewToFollow(page as Page, action.scope, action.ghostMode);
         case "runFollow":
             return followBack(page as Page);
         case "reviewRemove":

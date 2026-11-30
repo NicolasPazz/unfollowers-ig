@@ -2755,11 +2755,43 @@ export async function reviewUnfollowers(
 
 // Review the "to follow" list (people who follow you that you don't follow
 // back): decide who to actually follow (true) vs skip (false).
+// Which fans (followers you don't follow back) the follow-back review shows:
+//   "all"       -> every fan
+//   "nonghosts" -> fans who liked >=1 of your posts (worth following back)
+//   "ghosts"    -> fans who never liked a post
+export type FollowGhostMode = "all" | "nonghosts" | "ghosts";
+
 export async function reviewToFollow(
     page: Page,
-    scope: ReviewScope = "marked"
+    scope: ReviewScope = "marked",
+    ghostMode: FollowGhostMode = "all"
 ) {
     const csvPath = path.resolve("data", TO_FOLLOW_CSV);
+
+    // The ghost filters need the likes scan. Without it "liked / never liked"
+    // can't be known, and an empty likers set would mislabel everyone - so
+    // refuse rather than show a bogus split.
+    const likers = readUserSet(LIKERS_FILE);
+    if (ghostMode !== "all" && likers.size === 0) {
+        logger.error(
+            'I haven\'t scanned who liked your posts yet, so I can\'t tell non-ghosts from ghosts. ' +
+                'Run "Update my lists" (full refresh) or the "Update who liked my posts" step first.'
+        );
+        return;
+    }
+    const extraFilter =
+        ghostMode === "nonghosts"
+            ? (u: string) => likers.has(u)
+            : ghostMode === "ghosts"
+            ? (u: string) => !likers.has(u)
+            : undefined; // "all"
+    const groupLabel =
+        ghostMode === "nonghosts"
+            ? " - non-ghosts (liked a post)"
+            : ghostMode === "ghosts"
+            ? " - ghosts (never liked a post)"
+            : "";
+
     await reviewList(
         page,
         {
@@ -2770,7 +2802,8 @@ export async function reviewToFollow(
             missingMsg:
                 'You don\'t have a "to follow back" list yet. Build it from "Update my lists" first.',
             emptyMsg: "No accounts to review for this choice.",
-            heading: "Follow / Skip",
+            heading: `Follow / Skip${groupLabel}`,
+            extraFilter,
             actions: [
                 { key: "yes", label: "Follow", color: "#17bf63", log: "Follow" },
                 { key: "no", label: "Skip", color: "#8899a6", log: "Skip" },
@@ -2797,8 +2830,10 @@ export async function reviewToFollow(
 //   "all"    -> every follower
 //   "fans"   -> followers you don't follow back (followers - following)
 //   "skip"   -> the accounts you marked "skip" in the follow-back review
-//   "ghosts" -> followers who never liked a post (followers - likers.txt)
-export type RemoveGroup = "all" | "fans" | "skip" | "ghosts";
+//   "ghosts"    -> followers who never liked a post (followers - likers.txt)
+//   "ghostfans" -> ghosts you also don't follow back (ghost AND fan): the fans
+//                  who never engage, the usual pick for "remove as follower"
+export type RemoveGroup = "all" | "fans" | "skip" | "ghosts" | "ghostfans";
 
 // Review your followers and pick who to remove (make them stop following you).
 // Here "Remove" marks the pick (marcado true) and "Keep" leaves them; the
@@ -2818,7 +2853,7 @@ export async function reviewRemoveFollowers(
     // can't be known, and an empty likers set would wrongly flag EVERY follower as
     // a ghost - so refuse rather than show a bogus list.
     const likers = readUserSet(LIKERS_FILE);
-    if (group === "ghosts" && likers.size === 0) {
+    if ((group === "ghosts" || group === "ghostfans") && likers.size === 0) {
         logger.error(
             'I haven\'t scanned who liked your posts yet, so I can\'t tell which followers are "ghosts". ' +
                 'Run "Update my lists" (full refresh) or the "Update who liked my posts" step first.'
@@ -2833,6 +2868,8 @@ export async function reviewRemoveFollowers(
             ? (u: string) => skip.has(u)
             : group === "ghosts"
             ? (u: string) => !likers.has(u)
+            : group === "ghostfans"
+            ? (u: string) => !likers.has(u) && !following.has(u)
             : undefined; // "all"
     const groupLabel =
         group === "fans"
@@ -2841,6 +2878,8 @@ export async function reviewRemoveFollowers(
             ? "your skip list"
             : group === "ghosts"
             ? "ghosts (followers who never liked a post)"
+            : group === "ghostfans"
+            ? "ghost fans (never liked a post, you don't follow back)"
             : "all followers";
 
     await reviewList(

@@ -128,15 +128,18 @@ still marked.
 ### 3 — People who follow me
 
 - **Follow back:** `to_follow.csv` = `followers − following`. Review (Follow /
-  Skip; skips stored in `skip_follow.txt`), then Run. Private accounts settle to
-  a **"Pendiente" / "Requested"** button — that counts as a successful (pending)
-  follow.
+  Skip; skips stored in `skip_follow.txt`), then Run. You can narrow the review
+  to **non-ghosts** (fans who liked ≥1 post — the ones worth following back) or
+  **ghosts** (never liked); needs the likes scan first. Private accounts settle
+  to a **"Pendiente" / "Requested"** button — that counts as a successful
+  (pending) follow.
 - **Remove as follower:** uses Instagram's native **"Remove follower"** (it does
   **not** block them and does **not** change who you follow). The candidate list
   is *all your followers*, defaulting to **Keep**, so an un-reviewed run never
   removes anyone. Review by group — **all followers**, **fans** (followers you
-  don't follow back), your **skip list**, or **ghosts** (followers who never
-  liked a post; needs the likes scan first) — then Run. The Run opens **your own
+  don't follow back), your **skip list**, **ghosts** (followers who never liked
+  a post), or **ghost fans** (never liked **and** you don't follow back — the
+  usual pick; ghost groups need the likes scan first) — then Run. The Run opens **your own
   Followers list** and clicks the inline **Remove** button on each marked row
   (that's where Instagram puts the control — not in the other profile's "…"
   menu). It scrolls the list top-to-bottom removing the pending accounts, then
